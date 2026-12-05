@@ -58,6 +58,21 @@ Factorio AI Commander 让一位 AI 工程师加入你的游戏。在聊天框说
 指挥程序为每个星球维护一份账本作为唯一事实来源，在固定边界的领地里规划，并通过屏障和完成钩子一步步执行计划。
 模块结构见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
+## 为什么用 Rust 重写
+
+本项目最早是 Python 版：[factorio-ai-commander](https://github.com/saudademjj/factorio-ai-commander)。
+Rust 版包含 Python 版全部 14 个工具，另外新增 1 个；在对比用例上算出的结果完全相同；并以单个原生程序发布。
+同一台机器上的实测：
+
+| | Python 版 | Rust 版 |
+|---|---|---|
+| MCP 服务从启动到工具列表就绪 | 854 毫秒 | **157 毫秒**（快约 5.4 倍） |
+| 一次规划调用后的峰值内存 | 144 MB | **20 MB**（少约 86%） |
+| 需要安装的东西 | Python 3.11+ 和 31 个依赖包（219 MB） | **一个可执行文件**，Linux 上 18 MB |
+
+以上是两个版本各自运行 10 次全新进程、未连接游戏时的中位数。测的是指挥程序本身，不代表游戏里 AI 回复变快了多少，
+后者主要取决于大模型。测量方法和复现步骤见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+
 ## 快速上手
 
 ### Windows 启动器（最简单）
@@ -198,6 +213,9 @@ docs/      用户与开发文档
 <a href="https://github.com/saudademjj/factorio-ai-commander-space-age/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=saudademjj/factorio-ai-commander-space-age" alt="贡献者" />
 </a>
+
+Rust 版建立在 Python 版的基础之上，感谢每一位为它出过力的人：
+[factorio-ai-commander 的贡献者](https://github.com/saudademjj/factorio-ai-commander/graphs/contributors)。
 
 ## 许可证
 
