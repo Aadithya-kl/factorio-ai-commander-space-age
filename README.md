@@ -78,7 +78,7 @@ Measured on the same machine:
 |---|---|---|
 | MCP server start until the tool list is ready | 854 ms | **157 ms** (5.4× faster) |
 | Peak memory after one planning call | 144 MB | **20 MB** (86% less) |
-| What you install | Python 3.11+ and 31 packages (219 MB) | **one executable**, 18 MB on Linux |
+| What you install | Python 3.11+ and 31 packages (219 MB) | **one executable**, 18 MB after `strip` on Linux |
 
 These are medians of 10 fresh runs per version without a game connected. They measure the commander itself, not
 how fast the AI answers in game, which mostly depends on the language model. Method and how to reproduce:
