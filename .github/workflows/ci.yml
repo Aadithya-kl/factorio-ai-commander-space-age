@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        working-directory: rust
+        run: cargo build --locked --bins
+
+      - name: Test
+        working-directory: rust
+        run: cargo test --locked --all-targets
+
+      - name: Check the Lua mod
+        run: rust/target/debug/fai check-mod
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build native Windows binaries
+        run: pwsh -NoProfile -File rust/scripts/cargo.ps1 build --release --locked --bins
+
+      - name: Test
+        run: pwsh -NoProfile -File rust/scripts/cargo.ps1 test --release --locked --all-targets
+
+      - name: Check the Lua mod and build packages
+        run: |
+          $fai = Resolve-Path 'rust/target/release/fai.exe'
+          & $fai check-mod
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $fai pack-mod --out dist-ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $fai pack-windows --out dist-ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $windows = Get-ChildItem dist-ci/fai-rust-windows-*.zip | Select-Object -First 1
+          & $fai pack-release --out dist-ci --windows-package $windows.FullName
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: dist-ci/
+          if-no-files-found: error

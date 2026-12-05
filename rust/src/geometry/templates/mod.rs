@@ -1,0 +1,22 @@
+//! 布局模板（纯函数）。
+pub mod base;
+pub(crate) mod biolab;
+pub(crate) mod bots;
+pub mod bus_tap;
+pub mod chemical;
+pub mod fluids;
+pub mod meter;
+pub(crate) mod nuclear;
+pub mod solar;
+pub mod platform;
+pub(crate) mod planetary;
+pub(crate) mod quality;
+pub mod production;
+pub(crate) mod production_blocks;
+pub mod rail;
+pub mod sa_machines;
+pub(crate) mod sa_power;
+pub mod landing;
+pub mod mining;
+pub mod sa_mining;
+pub mod rail_network;

@@ -1,0 +1,20 @@
+{
+  "surface": "gleba",
+  "science_target": "agricultural-science-pack",
+  "science_rate": 0.08,
+  "self_loop_recipe": "pentapod-egg",
+  "crops": [
+    {
+      "crop": "yumako",
+      "recipe": "yumako-processing",
+      "seed": "yumako-seed",
+      "pulp": "yumako-mash"
+    },
+    {
+      "crop": "jellynut",
+      "recipe": "jellynut-processing",
+      "seed": "jellynut-seed",
+      "pulp": "jelly"
+    }
+  ]
+}

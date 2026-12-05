@@ -1,0 +1,11 @@
+[package]
+name = "factorio-copt"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "factorio_copt"
+crate-type = ["rlib"]
+
+[dependencies]
+libloading = "0.8.9"

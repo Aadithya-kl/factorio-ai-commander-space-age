@@ -1,0 +1,262 @@
+use super::{district, placement::Proposal, plan_run, planning};
+use crate::core::{taskctl, BuildMode, Error, Json, JsonExt, Result};
+use crate::geometry::{
+    bus_layout::BusManager,
+    module_fit,
+    templates::base::Entity,
+    upgrade_math::{self, UPGRADE_KINDS},
+};
+use crate::logistics::{mining::Supplier, LogisticsContext};
+use crate::world::{ledgers::json_entities_to_asset_records, Plan, PlanStep, WorldTransaction};
+use indexmap::IndexMap;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+pub(crate) const ACTIONS: &[&str] = &[
+    "upgrade_research", "plan_upgrade", "upgrade_factory", "plan_modules", "fill_modules",
+    "plan_beacons", "add_beacons", "add_gas_sink", "add_meters",
+];
+
+pub(crate) fn run(ctx: &LogisticsContext, action: &str, spec: &Json, wait: bool) -> Result<Json> {
+    ctx.perception.ensure_live()?;
+    ctx.perception.refresh_game_data()?;
+    let surface = ctx.surface();
+    let store = district::store(ctx)?;
+    let _lock = store.lock_game_mutation(Some(&surface))?;
+    if action == "add_meters" {
+        return super::meters::run_locked(ctx, spec, wait);
+    }
+    if matches!(action,"plan_beacons"|"add_beacons") {
+        return super::retrofits::beacons(ctx,spec,action == "add_beacons",wait);
+    }
+    if action == "add_gas_sink" {
+        return super::gas_sink::run_locked(ctx,spec,wait);
+    }
+    if action == "upgrade_research" {
+        return research(ctx, spec["apply"] == true);
+    }
+    let existing = store.plans(Some(&surface))?;
+    let apply = matches!(action,"upgrade_factory"|"fill_modules");
+    if apply {
+        if let Some(pending) = existing.values().find(|record| {
+            record.product == action && record.plan.district_id == ctx.active_district_id()
+                && record.status != "done" && record.plan.steps.first()
+                    .and_then(|step| step.params.get("_evolution_request")) == Some(spec)
+        }) {
+            return run_evolution(ctx, pending.plan.brief(), spec, wait);
+        }
+    }
+    let mut plan = planning::new_plan(ctx, action, 0.0, &existing);
+    let mut report = if matches!(action,"plan_upgrade"|"upgrade_factory") {
+        upgrade(ctx, spec, &mut plan)?
+    } else {
+        modules(ctx, spec, &mut plan)?
+    };
+    if plan.steps.is_empty() {
+        report["nothing"] = json!(true);
+        return Ok(report);
+    }
+    if apply {
+        plan.steps[0].params.insert("_evolution_request".into(), spec.clone());
+    }
+    let mut brief = planning::persist(ctx, plan)?;
+    brief.as_object_mut().unwrap().extend(report.as_object_mut().unwrap().clone());
+    if apply { run_evolution(ctx, brief, spec, wait) } else { Ok(brief) }
+}
+
+fn run_evolution(ctx: &LogisticsContext, brief: Json, spec: &Json, wait: bool) -> Result<Json> {
+    let id = brief["id"].as_str().expect("persisted evolution plan");
+    let run = plan_run::run_locked(ctx, plan_run::record(ctx, id)?, plan_run::Options {
+        mode: spec["build_mode"].as_str().and_then(BuildMode::parse), max_steps: 20, wait, timeout: 600.0,
+    })?;
+    let mut result = json!({"plan":brief,"run":run});
+    for key in ["ok","in_progress","left"] {
+        if let Some(value) = run.get(key) { result[key] = value.clone(); }
+    }
+    Ok(result)
+}
+
+fn research(ctx: &LogisticsContext, apply: bool) -> Result<Json> {
+    let suggestions = ctx.tech().upgrade_suggestions(&ctx.data());
+    let mut queued = Vec::new();
+    if apply {
+        let bridge = ctx.bridge();
+        let research = bridge.call("research_status", json!({}))?;
+        let mut known: BTreeSet<_> = research.list_of("queue").iter().filter_map(Json::as_str).collect();
+        let tech = ctx.tech();
+        for suggestion in &suggestions {
+            for name in suggestion.list_of("path").iter().filter_map(Json::as_str) {
+                if tech.techs.get(name).is_some_and(|t| !t.researched && t.trigger.is_none()) && known.insert(name) {
+                    bridge.call("set_research", json!({"tech":name,"mode":"append"}))?;
+                    queued.push(name);
+                }
+            }
+        }
+    }
+    Ok(json!({"suggest":suggestions,"queued":queued}))
+}
+
+fn current(ctx: &LogisticsContext) -> Result<Vec<Entity>> {
+    let bus = ctx.bus_state(None).ok_or_else(|| Error::Command("请先初始化工业区总线".into()))?;
+    let map = bus.tier_map.clone();
+    let mut entities = BusManager::new(bus, ctx.data()).full_layout()?.entities;
+    entities.extend(upgrade_math::retier(&Supplier::new(ctx.clone())?.built_entities(), &map));
+    Ok(entities)
+}
+
+fn upgrade(ctx: &LogisticsContext, spec: &Json, plan: &mut Plan) -> Result<Json> {
+    let data = ctx.data();
+    let requested: Vec<_> = spec.list_of("kinds").iter().filter_map(Json::as_str).collect();
+    let kinds = if requested.is_empty() { &UPGRADE_KINDS[..] } else { &requested };
+    let map = upgrade_math::tier_map(&ctx.tech(), &data, kinds);
+    let pairs = upgrade_math::upgrade_items(&current(ctx)?, &map);
+    let best: BTreeMap<_,_> = kinds.iter().map(|k| (*k,upgrade_math::best_upgrade_tier(k,&ctx.tech(),&data))).collect();
+    if pairs.is_empty() {
+        let suggestions = ctx.tech().upgrade_suggestions(&data);
+        return Ok(json!({"best":best,"suggest":suggestions,"reason":"没有可升档的 AI 建筑"}));
+    }
+    let summary = upgrade_math::summarize(&pairs,&data);
+    let specs: Vec<_> = pairs.iter().map(|(old,new)| {
+        let mut value = new.to_spec();
+        value["up"] = json!(old.name);
+        value
+    }).collect();
+    plan.tiers = serde_json::from_value(json!(best))?;
+    add_steps(plan,"upgrade",specs,summary["delta_kw"].as_f64().unwrap_or_default(),Some(&map))?;
+    Ok(json!({"upgrade":summary["groups"],"delta_mw":plan.power_kw / 1000.0}))
+}
+
+fn modules(ctx: &LogisticsContext, spec: &Json, plan: &mut Plan) -> Result<Json> {
+    let data = ctx.data();
+    let tech = ctx.tech();
+    let mut available: Vec<_> = data.modules.keys().filter(|m| tech.recipe_enabled(m)).cloned().collect();
+    available.sort();
+    if available.is_empty() { return Ok(json!({"reason":"尚未解锁插件配方"})); }
+    let bridge = ctx.bridge();
+    let mut samples = Vec::new();
+    for i in 0..spec["samples"].as_u64().unwrap() {
+        if i != 0 {
+            let stop = Instant::now() + Duration::from_secs_f64(spec["interval_s"].as_f64().unwrap());
+            while Instant::now() < stop {
+                taskctl::checkpoint()?;
+                std::thread::sleep(stop.saturating_duration_since(Instant::now()).min(Duration::from_millis(200)));
+            }
+        }
+        samples.push(bridge.call("module_targets",json!({"surface":ctx.surface()}))?.list_of("targets").to_vec());
+    }
+    let mut groups = module_fit::group_targets(&samples);
+    let items: BTreeSet<_> = groups.values().filter_map(|g| data.recipes.get(g.get("recipe")?.as_str()?))
+        .flat_map(|r| r.ingredients.iter().chain(&r.products).map(|i| i.name.as_str())).collect();
+    if !items.is_empty() {
+        let flow = bridge.call("production",json!({"surface":ctx.surface(),"items":items,"precision":"ten_minutes"}))?;
+        let stat = |stat: &str| -> IndexMap<String,f64> {
+            items.iter().map(|&item| (item.into(),flow[item][stat].as_f64().unwrap_or_default())).collect()
+        };
+        module_fit::flow_limits(&mut groups, &data, &stat("made"), &stat("used"));
+    }
+    let mut report = BTreeMap::new();
+    let mut specs = Vec::new();
+    let mut kw = 0.0;
+    for (key,g) in groups {
+        let group = Json::Object(g);
+        let recipes = spec.list_of("recipes");
+        if !recipes.is_empty() && !recipes.iter().any(|r| r == &group["key"] || r == &group["recipe"]) { continue; }
+        let row = module_fit::decide(group.as_object().unwrap(), &data, spec["policy"].as_str().unwrap(), &available)?;
+        kw += row["delta_w"].as_f64().unwrap_or_default() / 1000.0;
+        if !row.list_of("want").is_empty() {
+            specs.extend(group.list_of("ents").iter().map(|e| json!({"n":e["n"],"x":e["x"],"y":e["y"],"mo":row["want"],"fill":true})));
+        }
+        report.insert(key,row);
+    }
+    add_steps(plan,"modules",specs,kw,None)?;
+    Ok(json!({"groups":report,"available":available,"delta_mw":kw / 1000.0}))
+}
+
+fn add_steps(plan: &mut Plan, kind: &str, specs: Vec<Json>, kw: f64, map: Option<&IndexMap<String,String>>) -> Result<()> {
+    let batches = specs.chunks(4000);
+    for (i,batch) in batches.clone().enumerate() {
+        let mut step = PlanStep::new(&format!("s{}-{kind}",i+1),kind,
+            &format!("{} {} 个实体",if kind == "upgrade" { "升级" } else { "补装插件" },batch.len()));
+        for entity in batch {
+            if entity["fill"] != true {
+                *step.bom.entry(entity["n"].as_str().unwrap().into()).or_default() += 1;
+            }
+            for m in entity.list_of("mo").iter().filter_map(Json::as_str) {
+                *step.bom.entry(m.into()).or_default() += 1;
+            }
+        }
+        for (name,n) in &step.bom { *plan.bom.entry(name.clone()).or_default() += n; }
+        step.entities = batch.len() as i64;
+        step.power_kw = kw * batch.len() as f64 / specs.len() as f64;
+        step.params.insert("entities".into(), json!(batch));
+        if i+1 == batches.len() {
+            if let Some(map) = map { step.params.insert("map".into(),serde_json::to_value(map)?); }
+        }
+        if let Some(prev) = plan.steps.last() { step.needs.push(prev.id.clone()); }
+        plan.steps.push(step);
+    }
+    plan.power_kw = kw;
+    Ok(())
+}
+
+pub(super) fn placement(ctx: &LogisticsContext, step: &PlanStep, label: &str, mode: &str) -> Result<Proposal> {
+    let params = json!(step.params);
+    let map: IndexMap<String,String> = if params["map"].is_null() { IndexMap::new() } else { serde_json::from_value(params["map"].clone())? };
+    let entities = if params["entities"].is_null() && step.kind == "upgrade" {
+        upgrade_math::upgrade_items(&current(ctx)?, &map).into_iter().map(|(old,new)| {
+            let mut value = new.to_spec();
+            value["up"] = json!(old.name);
+            value
+        }).collect()
+    } else { params.list_of("entities").to_vec() };
+    let mut delta = WorldTransaction::new(label);
+    let district = ctx.active_district_id();
+    let surface = ctx.surface();
+    let store = district::store(ctx)?;
+    let budget = ctx.perception.power_budget(None);
+    if step.power_kw > 0.0 && mode != "ghost" {
+        let cap = upgrade_math::power_capacity_w(&budget,&ctx.data(),Some(&surface));
+        let use_w = budget["use_w"].as_f64().unwrap_or_default();
+        if (cap * upgrade_math::POWER_HEADROOM - use_w) < 1000.0 * step.power_kw {
+            return Err(Error::Command(format!("演进需要额外 {:.1} kW 电力，请先补足电网容量",step.power_kw)));
+        }
+    }
+    ctx.zones()?;
+    let new_assets = json_entities_to_asset_records(&entities,"ai",&district,label);
+    store.with_snapshot(Some(&surface), |snap| -> Result<()> {
+        let current = &snap.assets.assets;
+        let ledger = snap.asset_ledger();
+        for mut asset in new_assets {
+            let tiles = asset.tiles();
+            let overlaps = ledger.ai_asset_ids_at_tiles(&tiles);
+            let old = overlaps.iter().filter_map(|id| current.get(id)).find(|e|
+                e.x == asset.x && e.y == asset.y && e.w == asset.w && e.h == asset.h && e.district_id == district);
+            if let Some(old) = old {
+                if mode != "ghost" {
+                    asset.district_id = old.district_id.clone();
+                    asset.module_id = old.module_id.clone();
+                    if step.kind == "modules" {
+                        asset.asset_id = old.asset_id.clone();
+                        asset.meter_config = old.meter_config.clone();
+                    } else {
+                        asset.modules = old.modules.clone();
+                        asset.meter_config = old.meter_config.clone();
+                        delta.remove_assets.push(old.asset_id.clone());
+                    }
+                    delta.upsert_assets.push(asset);
+                }
+            }
+            delta.mutate_tiles.extend(tiles);
+        }
+        ledger.assert_ai_ownership_only(&delta.remove_assets,&delta.mutate_tiles,
+            &snap.spatial.human_tiles,&snap.spatial.no_ai_boxes,snap.spatial.human_margin,&Default::default())
+    })??;
+    if !map.is_empty() && mode != "ghost" {
+        let mut bus = BusManager::new(ctx.bus_state(None).ok_or_else(|| Error::Command("请先初始化工业区总线".into()))?,ctx.data());
+        bus.state.tier_map = upgrade_math::compose(&bus.state.tier_map,&map);
+        district::bus_delta(ctx,&bus,district::lease(ctx,&bus,None)?,&mut delta)?;
+    }
+    let request = json!({"entities":entities,"remove_ai":[],"mode":mode,"surface":surface,"label":label,"atomic":true});
+    Ok(Proposal { step:step.clone(),delta,request })
+}

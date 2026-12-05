@@ -1,0 +1,51 @@
+{
+  "surface": "vulcanus",
+  "fluid_cells": [
+    {
+      "recipe": "tungsten-carbide",
+      "machine": "assembling-machine-2",
+      "expected_fluid_in": "sulfuric-acid",
+      "expected_solid_out": "tungsten-carbide"
+    },
+    {
+      "recipe": "carbon",
+      "machine": "chemical-plant",
+      "expected_fluid_in": "sulfuric-acid",
+      "expected_solid_out": "carbon"
+    }
+  ],
+  "lava_channel": {
+    "x0": 0,
+    "y0": -4,
+    "rows": [
+      "......LLL......",
+      "......LLL......",
+      "......LLL......",
+      "......LLL......",
+      "......LLL......",
+      "......LLL......",
+      "......LLL......",
+      "......LLL......",
+      "......LLL......"
+    ],
+    "start": [1, 0],
+    "goal": [13, 0]
+  },
+  "water_channel": {
+    "x0": 0,
+    "y0": -4,
+    "rows": [
+      "......~~~......",
+      "......~~~......",
+      "......~~~......",
+      "......~~~......",
+      "......~~~......",
+      "......~~~......",
+      "......~~~......",
+      "......~~~......",
+      "......~~~......"
+    ],
+    "start": [1, 0],
+    "goal": [13, 0]
+  }
+}

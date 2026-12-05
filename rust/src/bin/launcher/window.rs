@@ -1,0 +1,881 @@
+use super::{
+    engine::{Event, Request, Worker},
+    game::JoinGame,
+    profile::{app_home, bundled_mod, password, port, remote_host, Mode, Preferences},
+};
+use fai::core::{Error, Result};
+use std::{
+    cell::RefCell,
+    io,
+    mem::{size_of, zeroed},
+    path::{Path, PathBuf},
+    ptr::null,
+    sync::mpsc::TryRecvError,
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{
+        CreateFontW, DeleteObject, GetSysColorBrush, SetBkMode, COLOR_WINDOW, HFONT, TRANSPARENT,
+    },
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        Controls::{
+            Dialogs::{
+                GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+                OFN_PATHMUSTEXIST, OPENFILENAMEW,
+            },
+            EM_LIMITTEXT,
+        },
+        HiDpi::{
+            AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow,
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        },
+        Input::KeyboardAndMouse::EnableWindow,
+        Shell::ShellExecuteW,
+        WindowsAndMessaging::*,
+    },
+};
+
+const TITLE: &str = "Factorio AI Commander";
+const WIDTH: i32 = 696;
+const HEIGHT: i32 = 538;
+const WINDOW_STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+const TIMER: usize = 1;
+
+const MODE: u16 = 100;
+const KEY: u16 = 101;
+const REMEMBER: u16 = 102;
+const FACTORIO: u16 = 110;
+const SAVE: u16 = 111;
+const MOD_LIST: u16 = 112;
+const GAME_PORT: u16 = 113;
+const LOCAL_PORT: u16 = 114;
+const SPACE_AGE: u16 = 115;
+const BROWSE_FACTORIO: u16 = 116;
+const BROWSE_SAVE: u16 = 117;
+const BROWSE_MODS: u16 = 118;
+const REMOTE_HOST: u16 = 120;
+const REMOTE_PORT: u16 = 121;
+const REMOTE_PASSWORD: u16 = 122;
+const REMOTE_SAVE: u16 = 123;
+const START: u16 = 130;
+const STOP: u16 = 131;
+const JOIN: u16 = 132;
+const LOGS: u16 = 133;
+const STATUS: u16 = 134;
+
+thread_local! {
+    static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain([0]).collect()
+}
+
+fn win_error(action: &str) -> Error {
+    Error::Io(format!("{action}：{}", io::Error::last_os_error()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Common,
+    Local,
+    Remote,
+}
+
+struct Control {
+    id: u16,
+    handle: HWND,
+    rect: [i32; 4],
+    group: Group,
+    font: usize,
+    editable: bool,
+}
+
+struct Window {
+    hwnd: HWND,
+    home: PathBuf,
+    bundle: PathBuf,
+    preferences: Preferences,
+    controls: Vec<Control>,
+    fonts: [HFONT; 2],
+    worker: Option<Worker>,
+    join: Option<JoinGame>,
+    data_folder: PathBuf,
+    close_after_stop: bool,
+}
+
+pub(super) fn run() -> Result<()> {
+    let home = app_home()?;
+    let bundle = bundled_mod()?;
+    let (preferences, message) = match Preferences::load(&home) {
+        Ok(prefs) => (prefs, "填寫 DeepSeek API Key 後即可啟動。".into()),
+        Err(error) => (Preferences::default(), error.to_string()),
+    };
+    let class = wide("FactorioAICommanderLauncher");
+    let title = wide(TITLE);
+    let hwnd = unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let handle = GetModuleHandleW(null());
+        let registry = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: handle,
+            hCursor: LoadCursorW(0, IDC_ARROW),
+            hIcon: LoadIconW(0, IDI_APPLICATION),
+            hbrBackground: (COLOR_WINDOW + 1) as isize,
+            lpszClassName: class.as_ptr(),
+            ..zeroed()
+        };
+        if RegisterClassW(&registry) == 0 {
+            return Err(win_error("無法註冊啟動器窗口"));
+        }
+        let dpi = GetDpiForSystem().max(96);
+        let mut size = RECT {
+            left: 0,
+            top: 0,
+            right: scale(WIDTH, dpi),
+            bottom: scale(HEIGHT, dpi),
+        };
+        AdjustWindowRectExForDpi(&mut size, WINDOW_STYLE, 0, 0, dpi);
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            WINDOW_STYLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            size.right - size.left,
+            size.bottom - size.top,
+            0,
+            0,
+            handle,
+            null(),
+        )
+    };
+    if hwnd == 0 {
+        return Err(win_error("無法建立啟動器窗口"));
+    }
+    let mut window = Window {
+        hwnd,
+        home: home.clone(),
+        bundle,
+        preferences,
+        controls: Vec::new(),
+        fonts: [0; 2],
+        worker: None,
+        join: None,
+        data_folder: home,
+        close_after_stop: false,
+    };
+    window.build(&message)?;
+    WINDOW.with(|cell| *cell.borrow_mut() = Some(window));
+    unsafe {
+        SetTimer(hwnd, TIMER, 150, None);
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        let mut event: MSG = zeroed();
+        loop {
+            match GetMessageW(&mut event, 0, 0, 0) {
+                -1 => return Err(win_error("無法讀取窗口訊息")),
+                0 => break,
+                _ => {
+                    if IsDialogMessageW(hwnd, &event) == 0 {
+                        TranslateMessage(&event);
+                        DispatchMessageW(&event);
+                    }
+                }
+            }
+        }
+    }
+    WINDOW.with(|cell| cell.borrow_mut().take());
+    Ok(())
+}
+
+pub(super) fn report_error(message: &str) {
+    dialog(0, message, MB_OK | MB_ICONERROR);
+}
+
+fn dialog(hwnd: HWND, message: &str, flags: u32) -> i32 {
+    let text = wide(message);
+    let title = wide(TITLE);
+    unsafe { MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), flags) }
+}
+
+fn scale(value: i32, dpi: u32) -> i32 {
+    (value * dpi as i32 + 48) / 96
+}
+
+impl Window {
+    fn build(&mut self, initial: &str) -> Result<()> {
+        let group = Group::Common;
+        self.control(0, "STATIC", TITLE, 0, 0, [24, 20, 652, 44], group, 1)?;
+        self.label("啟動方式", 72, group)?;
+        self.control(
+            MODE,
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL,
+            0,
+            [162, 68, 510, 170],
+            group,
+            0,
+        )?;
+        for text in [
+            "在此 Windows 開服並啟動 Agent",
+            "連接已有伺服器，只啟動 Agent",
+        ] {
+            let text = wide(text);
+            unsafe {
+                SendMessageW(self.handle(MODE), CB_ADDSTRING, 0, text.as_ptr() as LPARAM);
+            }
+        }
+        self.label("DeepSeek API Key", 114, group)?;
+        self.edit(KEY, 162, 108, 510, ES_PASSWORD as u32, group)?;
+        self.control(
+            REMEMBER,
+            "BUTTON",
+            "記住密鑰與 RCON 密碼（此 Windows 帳號）",
+            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+            0,
+            [162, 149, 510, 30],
+            group,
+            0,
+        )?;
+
+        let group = Group::Local;
+        self.control(0, "STATIC", "本機開服", 0, 0, [24, 193, 120, 28], group, 0)?;
+        self.path(FACTORIO, BROWSE_FACTORIO, "Factorio 程式", 226)?;
+        self.path(SAVE, BROWSE_SAVE, "來源存檔", 268)?;
+        self.path(MOD_LIST, BROWSE_MODS, "其他模組清單", 310)?;
+        self.label("遊戲 UDP 埠", 358, group)?;
+        self.edit(GAME_PORT, 162, 351, 130, ES_NUMBER as u32, group)?;
+        self.control(
+            0,
+            "STATIC",
+            "本機 RCON 埠",
+            0,
+            0,
+            [327, 358, 136, 30],
+            group,
+            0,
+        )?;
+        self.edit(LOCAL_PORT, 462, 351, 130, ES_NUMBER as u32, group)?;
+        self.control(
+            SPACE_AGE,
+            "BUTTON",
+            "啟用 Space Age",
+            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+            0,
+            [162, 391, 510, 29],
+            group,
+            0,
+        )?;
+        self.control(
+            0,
+            "STATIC",
+            "存檔留空時開新圖。其他模組選填 mod-list.json。",
+            0,
+            0,
+            [162, 424, 510, 25],
+            group,
+            0,
+        )?;
+
+        let group = Group::Remote;
+        self.control(
+            0,
+            "STATIC",
+            "已有伺服器",
+            0,
+            0,
+            [24, 193, 128, 28],
+            group,
+            0,
+        )?;
+        for (id, label, y, styles) in [
+            (REMOTE_HOST, "主機名稱／IP", 226, 0),
+            (REMOTE_PORT, "RCON TCP 埠", 268, ES_NUMBER as u32),
+            (REMOTE_PASSWORD, "RCON 密碼", 310, ES_PASSWORD as u32),
+            (REMOTE_SAVE, "存檔代號", 352, 0),
+        ] {
+            self.label(label, y + 6, group)?;
+            self.edit(id, 162, y, 510, styles, group)?;
+        }
+        self.control(
+            0,
+            "STATIC",
+            "伺服器需載入 AI Bridge 0.2.7。更換存檔時請使用新代號。",
+            0,
+            0,
+            [162, 402, 510, 42],
+            group,
+            0,
+        )?;
+
+        let group = Group::Common;
+        for (id, label, x, width) in [
+            (START, "啟動", 24, 210),
+            (STOP, "停止", 246, 112),
+            (JOIN, "加入遊戲", 370, 126),
+            (LOGS, "資料與日誌", 508, 164),
+        ] {
+            let style = if id == START {
+                BS_DEFPUSHBUTTON
+            } else {
+                BS_PUSHBUTTON
+            };
+            self.control(
+                id,
+                "BUTTON",
+                label,
+                style as u32 | WS_TABSTOP,
+                0,
+                [x, 450, width, 39],
+                group,
+                0,
+            )?;
+        }
+        self.control(
+            STATUS,
+            "STATIC",
+            initial,
+            0,
+            0,
+            [24, 498, 648, 38],
+            group,
+            0,
+        )?;
+        unsafe {
+            SendMessageW(
+                self.handle(MODE),
+                CB_SETCURSEL,
+                usize::from(self.preferences.mode == Mode::Remote),
+                0,
+            );
+            for id in [KEY, REMOTE_PASSWORD] {
+                SendMessageW(self.handle(id), EM_LIMITTEXT, 512, 0);
+            }
+            for id in [GAME_PORT, LOCAL_PORT, REMOTE_PORT] {
+                SendMessageW(self.handle(id), EM_LIMITTEXT, 5, 0);
+            }
+        }
+        for (id, value) in [
+            (FACTORIO, self.preferences.factorio.clone()),
+            (SAVE, self.preferences.save.clone()),
+            (MOD_LIST, self.preferences.mod_list.clone()),
+            (GAME_PORT, self.preferences.game_port.to_string()),
+            (LOCAL_PORT, self.preferences.local_rcon_port.to_string()),
+            (REMOTE_HOST, self.preferences.remote_host.clone()),
+            (REMOTE_PORT, self.preferences.remote_port.to_string()),
+            (REMOTE_SAVE, self.preferences.remote_save.clone()),
+        ] {
+            self.set_text(id, &value);
+        }
+        self.set_check(REMEMBER, self.preferences.remember);
+        self.set_check(SPACE_AGE, self.preferences.space_age);
+        match self.preferences.credentials() {
+            Ok((key, rcon)) => {
+                self.set_text(KEY, &key);
+                self.set_text(REMOTE_PASSWORD, &rcon);
+                if !key.is_empty() {
+                    self.status("設定已載入。可直接按啟動。");
+                }
+            }
+            Err(error) => self.status(&error.to_string()),
+        }
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
+        self.position(dpi);
+        self.set_mode();
+        self.buttons(false);
+        Ok(())
+    }
+
+    fn control(
+        &mut self,
+        id: u16,
+        class: &str,
+        text: &str,
+        style: u32,
+        ex: u32,
+        rect: [i32; 4],
+        group: Group,
+        font: usize,
+    ) -> Result<()> {
+        let class = wide(class);
+        let text = wide(text);
+        let [x, y, w, h] = rect;
+        let handle = unsafe {
+            CreateWindowExW(
+                ex,
+                class.as_ptr(),
+                text.as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                x,
+                y,
+                w,
+                h,
+                self.hwnd,
+                id as isize,
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        if handle == 0 {
+            return Err(win_error("無法建立窗口控制項"));
+        }
+        self.controls.push(Control {
+            id,
+            handle,
+            rect,
+            group,
+            font,
+            editable: style & WS_TABSTOP != 0 && !matches!(id, START | STOP | JOIN | LOGS),
+        });
+        Ok(())
+    }
+
+    fn label(&mut self, text: &str, y: i32, group: Group) -> Result<()> {
+        self.control(0, "STATIC", text, 0, 0, [24, y, 136, 30], group, 0)
+    }
+
+    fn edit(
+        &mut self,
+        id: u16,
+        x: i32,
+        y: i32,
+        width: i32,
+        style: u32,
+        group: Group,
+    ) -> Result<()> {
+        self.control(
+            id,
+            "EDIT",
+            "",
+            WS_TABSTOP | ES_AUTOHSCROLL as u32 | style,
+            WS_EX_CLIENTEDGE,
+            [x, y, width, 31],
+            group,
+            0,
+        )
+    }
+
+    fn path(&mut self, field: u16, browse: u16, label: &str, y: i32) -> Result<()> {
+        self.label(label, y + 6, Group::Local)?;
+        self.edit(field, 162, y, 427, 0, Group::Local)?;
+        self.control(
+            browse,
+            "BUTTON",
+            "瀏覽…",
+            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+            0,
+            [599, y, 73, 31],
+            Group::Local,
+            0,
+        )
+    }
+
+    fn position(&mut self, dpi: u32) {
+        let face = wide("Segoe UI");
+        let fonts = [(-17, 400), (-31, 600)].map(|(height, weight)| unsafe {
+            CreateFontW(
+                -scale(-height, dpi),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                face.as_ptr(),
+            )
+        });
+        for control in &self.controls {
+            let [x, y, w, h] = control.rect.map(|n| scale(n, dpi));
+            unsafe {
+                MoveWindow(control.handle, x, y, w, h, 1);
+                if fonts[control.font] != 0 {
+                    SendMessageW(control.handle, WM_SETFONT, fonts[control.font] as WPARAM, 1);
+                }
+            }
+        }
+        for font in self.fonts {
+            if font != 0 {
+                unsafe {
+                    DeleteObject(font);
+                }
+            }
+        }
+        self.fonts = fonts;
+    }
+
+    fn handle(&self, id: u16) -> HWND {
+        self.controls
+            .iter()
+            .find(|control| control.id == id)
+            .expect("known widget")
+            .handle
+    }
+
+    fn set_text(&self, id: u16, value: &str) {
+        let text = wide(value);
+        unsafe {
+            SetWindowTextW(self.handle(id), text.as_ptr());
+        }
+    }
+
+    fn text(&self, id: u16) -> String {
+        let handle = self.handle(id);
+        unsafe {
+            let len = GetWindowTextLengthW(handle).max(0);
+            let mut buffer = vec![0; len as usize + 1];
+            let read = GetWindowTextW(handle, buffer.as_mut_ptr(), len + 1).max(0);
+            String::from_utf16_lossy(&buffer[..read as usize])
+        }
+    }
+
+    fn set_check(&self, id: u16, checked: bool) {
+        unsafe {
+            SendMessageW(self.handle(id), BM_SETCHECK, usize::from(checked), 0);
+        }
+    }
+
+    fn checked(&self, id: u16) -> bool {
+        unsafe { SendMessageW(self.handle(id), BM_GETCHECK, 0, 0) == 1 }
+    }
+
+    fn mode(&self) -> Mode {
+        if unsafe { SendMessageW(self.handle(MODE), CB_GETCURSEL, 0, 0) } == 1 {
+            Mode::Remote
+        } else {
+            Mode::Local
+        }
+    }
+
+    fn set_mode(&self) {
+        let remote = self.mode() == Mode::Remote;
+        for control in &self.controls {
+            let visible = match control.group {
+                Group::Common => true,
+                Group::Local => !remote,
+                Group::Remote => remote,
+            };
+            unsafe {
+                ShowWindow(control.handle, if visible { SW_SHOW } else { SW_HIDE });
+            }
+        }
+        self.set_text(
+            START,
+            if remote {
+                "連接伺服器並啟動 Agent"
+            } else {
+                "啟動伺服器與 Agent"
+            },
+        );
+    }
+
+    fn buttons(&self, busy: bool) {
+        unsafe {
+            EnableWindow(self.handle(START), i32::from(!busy));
+            EnableWindow(self.handle(STOP), i32::from(busy));
+            EnableWindow(self.handle(JOIN), i32::from(self.join.is_some()));
+            for control in self.controls.iter().filter(|control| control.editable) {
+                EnableWindow(control.handle, i32::from(!busy));
+            }
+        }
+    }
+
+    fn status(&self, value: &str) {
+        self.set_text(STATUS, value);
+    }
+
+    fn start(&mut self) -> Result<()> {
+        if self.worker.is_some() {
+            return Ok(());
+        }
+        let mut prefs = self.preferences.clone();
+        prefs.mode = self.mode();
+        prefs.remember = self.checked(REMEMBER);
+        let key = self.text(KEY).trim().to_owned();
+        password(&key, "DeepSeek API Key")?;
+        let rcon_password = self.text(REMOTE_PASSWORD);
+        match prefs.mode {
+            Mode::Local => {
+                prefs.factorio = self.text(FACTORIO);
+                prefs.save = self.text(SAVE);
+                prefs.mod_list = self.text(MOD_LIST);
+                prefs.game_port = port(&self.text(GAME_PORT), "遊戲 UDP 埠")?;
+                prefs.local_rcon_port = port(&self.text(LOCAL_PORT), "本機 RCON 埠")?;
+                prefs.space_age = self.checked(SPACE_AGE);
+            }
+            Mode::Remote => {
+                prefs.remote_host = remote_host(&self.text(REMOTE_HOST))?;
+                prefs.remote_port = port(&self.text(REMOTE_PORT), "RCON TCP 埠")?;
+                password(&rcon_password, "RCON 密碼")?;
+                prefs.remote_save = self.text(REMOTE_SAVE).trim().to_owned();
+                if prefs.remote_save.is_empty() {
+                    prefs.remote_save = "default".into();
+                }
+                if prefs.remote_save.len() > 120 {
+                    return Err(Error::Value("存檔代號太長".into()));
+                }
+            }
+        }
+        let worker = Worker::launch(Request {
+            preferences: prefs.clone(),
+            home: self.home.clone(),
+            bundle: self.bundle.clone(),
+            key,
+            remote_password: rcon_password,
+        })?;
+        self.preferences = prefs;
+        self.worker = Some(worker);
+        self.data_folder = self.home.clone();
+        self.join = None;
+        self.buttons(true);
+        self.status("準備啟動…");
+        Ok(())
+    }
+
+    fn stop(&self) {
+        if let Some(worker) = &self.worker {
+            worker.stop();
+            unsafe {
+                EnableWindow(self.handle(STOP), 0);
+            }
+            self.status("正在停止…");
+        }
+    }
+
+    fn poll(&mut self) -> bool {
+        let mut messages = Vec::new();
+        if let Some(worker) = &self.worker {
+            loop {
+                match worker.events.try_recv() {
+                    Ok(event) => {
+                        let finished = matches!(event, Event::Finished { .. });
+                        messages.push(event);
+                        if finished {
+                            break;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        messages.push(Event::Finished {
+                            message: "啟動工作已意外結束。".into(),
+                            failed: true,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        for message in messages {
+            match message {
+                Event::Progress(text) => self.status(&text),
+                Event::Folder(folder) => self.data_folder = folder,
+                Event::Running { message, join } => {
+                    self.join = join;
+                    if self.worker.as_ref().is_some_and(|worker| {
+                        !worker.cancel.load(std::sync::atomic::Ordering::Acquire)
+                    }) {
+                        self.buttons(true);
+                        self.status(&message);
+                    }
+                }
+                Event::ServerOnly(detail) => {
+                    self.close_after_stop = false;
+                    self.buttons(true);
+                    self.status(&detail);
+                }
+                Event::Finished { message, failed } => {
+                    self.worker = None;
+                    self.join = None;
+                    self.buttons(false);
+                    self.status(&message);
+                    if self.close_after_stop {
+                        return true;
+                    }
+                    if failed {
+                        dialog(self.hwnd, &message, MB_OK | MB_ICONERROR);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn close(&mut self) -> bool {
+        if self.worker.is_none() {
+            return true;
+        }
+        if !self.close_after_stop
+            && dialog(
+                self.hwnd,
+                "要停止 Agent 和由此窗口啟動的本機伺服器，再關閉窗口嗎？",
+                MB_OKCANCEL | MB_ICONQUESTION,
+            ) == IDOK
+        {
+            self.close_after_stop = true;
+            self.stop();
+        }
+        false
+    }
+
+    fn click(&mut self, id: u16) -> Result<()> {
+        match id {
+            START => self.start()?,
+            STOP => self.stop(),
+            JOIN => {
+                if let Some(game) = &self.join {
+                    game.open()?;
+                }
+            }
+            LOGS => {
+                std::fs::create_dir_all(&self.data_folder)?;
+                open_folder(self.hwnd, &self.data_folder)?;
+            }
+            BROWSE_FACTORIO | BROWSE_SAVE | BROWSE_MODS => {
+                let (field, caption, filter) = match id {
+                    BROWSE_FACTORIO => (
+                        FACTORIO,
+                        "選擇 Factorio 執行檔",
+                        "Factorio (*.exe)\0*.exe\0",
+                    ),
+                    BROWSE_SAVE => (SAVE, "選擇來源存檔", "Factorio 存檔 (*.zip)\0*.zip\0"),
+                    _ => (
+                        MOD_LIST,
+                        "選擇其他模組清單",
+                        "Factorio 模組清單 (mod-list.json)\0mod-list.json\0",
+                    ),
+                };
+                if let Some(path) = pick_file(self.hwnd, caption, filter) {
+                    self.set_text(field, &path);
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        for font in self.fonts {
+            if font != 0 {
+                unsafe {
+                    DeleteObject(font);
+                }
+            }
+        }
+    }
+}
+
+fn open_folder(hwnd: HWND, path: &Path) -> Result<()> {
+    let action = wide("open");
+    let directory = wide(&path.to_string_lossy());
+    let status = unsafe {
+        ShellExecuteW(
+            hwnd,
+            action.as_ptr(),
+            directory.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if status > 32 {
+        Ok(())
+    } else {
+        Err(Error::Io("無法打開資料夾".into()))
+    }
+}
+
+fn pick_file(hwnd: HWND, title: &str, filter: &str) -> Option<String> {
+    let title = wide(title);
+    let filter = wide(filter);
+    let mut filename = vec![0u16; 32768];
+    let mut data: OPENFILENAMEW = unsafe { zeroed() };
+    data.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    data.hwndOwner = hwnd;
+    data.lpstrTitle = title.as_ptr();
+    data.lpstrFilter = filter.as_ptr();
+    data.lpstrFile = filename.as_mut_ptr();
+    data.nMaxFile = filename.len() as u32;
+    data.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if unsafe { GetOpenFileNameW(&mut data) } == 0 {
+        return None;
+    }
+    let size = filename
+        .iter()
+        .position(|value| *value == 0)
+        .unwrap_or(filename.len());
+    Some(String::from_utf16_lossy(&filename[..size]))
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_CTLCOLORSTATIC {
+        SetBkMode(wp as isize, TRANSPARENT as i32);
+        return GetSysColorBrush(COLOR_WINDOW);
+    }
+    if msg == WM_DESTROY {
+        KillTimer(hwnd, TIMER);
+        PostQuitMessage(0);
+        return 0;
+    }
+    let mut handled = false;
+    let mut destroy = false;
+    if matches!(msg, WM_COMMAND | WM_TIMER | WM_CLOSE | WM_DPICHANGED) {
+        WINDOW.with(|cell| {
+            let Ok(mut current) = cell.try_borrow_mut() else {
+                return;
+            };
+            let Some(window) = current.as_mut() else {
+                return;
+            };
+            match msg {
+                WM_COMMAND => {
+                    let id = wp as u16;
+                    let code = (wp >> 16) as u16;
+                    if id == MODE && code == CBN_SELCHANGE as u16 {
+                        window.set_mode();
+                    } else if code == BN_CLICKED as u16 {
+                        if let Err(error) = window.click(id) {
+                            let message = error.to_string();
+                            window.status(&message);
+                            dialog(hwnd, &message, MB_OK | MB_ICONERROR);
+                        }
+                    }
+                }
+                WM_TIMER => destroy = window.poll(),
+                WM_CLOSE => destroy = window.close(),
+                WM_DPICHANGED => {
+                    let size = &*(lp as *const RECT);
+                    SetWindowPos(
+                        hwnd,
+                        0,
+                        size.left,
+                        size.top,
+                        size.right - size.left,
+                        size.bottom - size.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    window.position(u32::from(wp as u16));
+                }
+                _ => unreachable!(),
+            }
+            handled = true;
+        });
+    }
+    if destroy {
+        DestroyWindow(hwnd);
+    }
+    if handled {
+        0
+    } else {
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}

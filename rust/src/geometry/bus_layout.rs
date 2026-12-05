@@ -1,0 +1,2906 @@
+//! 主总线管理：车道分配、南侧槽位、取料口/汇入口、走廊自动布线、
+//! 供电主干、持久化与增量差异。状态（BusState）只记录“意图”，完整布局每次从状态确定性地重新生成。
+
+use crate::core::utils::{dumps_indent, fmt_g, Error, Json, JsonExt, Map, Result};
+use crate::geometry::routers::belt_router::{route_with_retry, FxSet, RouteResult};
+use crate::geometry::templates::base::*;
+use crate::geometry::templates::bus_tap::*;
+use crate::geometry::templates::fluids::{check_fluids, check_sa_fluids, fluid_role, is_fluid_entity, is_sa_fluid_entity, PIPE};
+use crate::geometry::templates::meter::{meter_rate, place_meter, place_quota};
+use crate::rules::gamedata::GameData;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+pub const SEARCH_SPAN: i64 = 16;
+
+pub fn bus_err(msg: String) -> Error {
+    Error::Named("BusError".into(), msg)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Lane {
+    pub index: i64,
+    pub item: String,
+    pub fc: i64,
+    #[serde(default)]
+    pub from_west: bool,
+    #[serde(default)]
+    pub supply: f64,
+    #[serde(default)]
+    pub demand: f64,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub to_end: bool,
+    #[serde(default)]
+    pub quota: bool,
+}
+
+impl Lane {
+    pub fn has_key(&self) -> bool {
+        self.key.as_deref().map(|k| !k.is_empty()).unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TapRec {
+    pub lane: i64,
+    pub x: i64,
+    pub module: String,
+    pub port: String,
+    #[serde(default)]
+    pub rate: f64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub share_output: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FeedRec {
+    pub lane: i64,
+    pub c: i64,
+    pub module: String,
+    pub port: String,
+    #[serde(default)]
+    pub rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModuleRec {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+    pub entities: Vec<Entity>,
+    pub ports: Vec<Port>,
+    #[serde(default)]
+    pub external: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub info: Map,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RouteRec {
+    pub module: String,
+    pub port: String,
+    pub entities: Vec<Entity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CrossRec {
+    pub id: String,
+    pub col: i64,
+    pub groups: i64,
+    pub entities: Vec<Entity>,
+    pub top: Tile,
+    pub exit: Tile,
+    pub anchor: Tile,
+    #[serde(default)]
+    pub fluid: Option<String>,
+}
+
+fn d1() -> i64 {
+    1
+}
+fn d6() -> i64 {
+    6
+}
+fn d4() -> i64 {
+    4
+}
+fn tb() -> String {
+    "transport-belt".into()
+}
+fn sep() -> String {
+    "small-electric-pole".into()
+}
+fn t_true() -> bool {
+    true
+}
+fn csg() -> i64 {
+    CROSS_STUB_GROUPS
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BusState {
+    #[serde(default = "d1")]
+    pub version: i64,
+    pub x0: i64,
+    #[serde(rename = "B")]
+    pub b: i64,
+    #[serde(default = "d6")]
+    pub corridor: i64,
+    #[serde(default = "d4")]
+    pub slot_gap: i64,
+    #[serde(default = "tb")]
+    pub belt: String,
+    #[serde(default = "sep")]
+    pub pole: String,
+    pub end_x: i64,
+    #[serde(default)]
+    pub lanes: Vec<Lane>,
+    #[serde(default)]
+    pub taps: Vec<TapRec>,
+    #[serde(default)]
+    pub feeds: Vec<FeedRec>,
+    #[serde(default)]
+    pub modules: Vec<ModuleRec>,
+    #[serde(default)]
+    pub detached: Vec<ModuleRec>,
+    #[serde(default)]
+    pub routes: Vec<RouteRec>,
+    #[serde(default)]
+    pub poles: Vec<Entity>,
+    #[serde(default)]
+    pub crossings: Vec<CrossRec>,
+    #[serde(default)]
+    pub reserved: Vec<(i64, i64)>,
+    #[serde(default)]
+    pub gaps: Vec<(i64, i64)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lane_gaps: BTreeMap<i64, Vec<(i64, i64)>>,
+    #[serde(default)]
+    pub tier_map: indexmap::IndexMap<String, String>,
+    #[serde(default)]
+    pub trim_shared: bool,
+    #[serde(default = "t_true")]
+    pub meter_out: bool,
+    #[serde(default = "csg")]
+    pub cross_stub_groups: i64,
+    #[serde(default)]
+    pub aquilo_heat: bool,
+}
+
+impl BusState {
+    pub fn new(x0: i64, b: i64) -> BusState {
+        BusState {
+            version: 1,
+            x0,
+            b,
+            corridor: 6,
+            slot_gap: 4,
+            belt: tb(),
+            pole: sep(),
+            end_x: x0 + 1,
+            lanes: vec![],
+            taps: vec![],
+            feeds: vec![],
+            modules: vec![],
+            detached: vec![],
+            routes: vec![],
+            poles: vec![],
+            crossings: vec![],
+            reserved: vec![],
+            gaps: vec![],
+            lane_gaps: BTreeMap::new(),
+            tier_map: Default::default(),
+            trim_shared: false,
+            meter_out: true,
+            cross_stub_groups: CROSS_STUB_GROUPS,
+            aquilo_heat: false,
+        }
+    }
+    pub fn belt_now(&self) -> String {
+        self.tier_map.get(&self.belt).cloned().unwrap_or_else(|| self.belt.clone())
+    }
+    pub fn geom(&self) -> BusGeom {
+        BusGeom { x0: self.x0, b: self.b, corridor: self.corridor, belt: self.belt.clone() }
+    }
+    /// item 的第一条公用车道（返回下标）。
+    pub fn lane_of(&self, item: &str) -> Option<usize> {
+        self.lanes.iter().position(|ln| ln.item == item && !ln.has_key())
+    }
+    pub fn lanes_of(&self, item: &str, key: Option<&str>) -> Vec<usize> {
+        self.lanes
+            .iter()
+            .enumerate()
+            .filter(|(_, ln)| ln.item == item && ln.key.as_deref().filter(|k| !k.is_empty()) == key.filter(|k| !k.is_empty()))
+            .map(|(i, _)| i)
+            .collect()
+    }
+    /// 规划器记的车道引用：{"lane": 编号} 或 {"module": 开出这条车道的产线编号}。
+    pub fn lane_by_ref(&self, rf: Option<&Json>, item: &str) -> Option<usize> {
+        let rf = rf.filter(|r| crate::core::utils::truthy(r))?;
+        if let Some(l) = rf.key("lane") {
+            let li = crate::core::utils::as_i64(l);
+            return self.lanes.iter().position(|ln| Some(ln.index) == li && ln.item == item && !ln.has_key());
+        }
+        let mid = rf.key("module").map(crate::core::utils::as_str_lossy);
+        self.lanes.iter().position(|ln| {
+            ln.item == item && !ln.has_key() && self.feeds.iter().any(|f| f.lane == ln.index && Some(&f.module) == mid.as_ref() && f.c == ln.fc)
+        })
+    }
+    pub fn trimmed(&self, ln: &Lane) -> bool {
+        ln.has_key() || (self.trim_shared && !ln.to_end)
+    }
+    pub fn key_end(&self, ln: &Lane) -> i64 {
+        if !self.trimmed(ln) {
+            return self.end_x;
+        }
+        std::iter::once(ln.fc)
+            .chain(self.taps.iter().filter(|t| t.lane == ln.index).map(|t| t.x))
+            .chain(self.feeds.iter().filter(|f| f.lane == ln.index).map(|f| f.c))
+            .max()
+            .unwrap()
+    }
+    pub fn merged(&self, ln: &Lane) -> f64 {
+        self.feeds.iter().filter(|f| f.lane == ln.index && f.c != ln.fc).map(|f| f.rate).sum()
+    }
+    pub fn south_load(&self, ln: &Lane) -> f64 {
+        let m = self.merged(ln);
+        (ln.supply - m).max(0.0) / 2.0 + m
+    }
+    pub fn module(&self, mid: &str) -> Option<&ModuleRec> {
+        self.modules.iter().chain(self.detached.iter()).find(|m| m.id == mid)
+    }
+    pub fn module_mut(&mut self, mid: &str) -> Option<&mut ModuleRec> {
+        self.modules.iter_mut().chain(self.detached.iter_mut()).find(|m| m.id == mid)
+    }
+    pub fn lane_idx(&self, index: i64) -> Option<usize> {
+        self.lanes.iter().position(|l| l.index == index)
+    }
+    /// Bus rows in use: one past the highest lane number. Equal to the lane count unless
+    /// a demolished module's lane left its row empty.
+    pub fn rows(&self) -> i64 {
+        self.lanes.iter().map(|l| l.index + 1).max().unwrap_or(0)
+    }
+    /// Number for a new lane: the lowest free row, so a rebuilt module gets back the row
+    /// its demolished predecessor used.
+    pub fn next_lane_index(&self) -> i64 {
+        (0i64..)
+            .find(|i| {
+                (!self.aquilo_heat || i.rem_euclid(4) == 0)
+                    && !self.lanes.iter().any(|l| l.index == *i)
+            })
+            .unwrap()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BusReport {
+    pub collisions: Vec<(Tile, String, String)>,
+    pub issues: Vec<Issue>,
+    pub power: PowerReport,
+    pub lane_items: indexmap::IndexMap<String, Vec<String>>,
+    pub warnings: Vec<String>,
+}
+
+impl BusReport {
+    pub fn ok(&self) -> bool {
+        self.collisions.is_empty() && self.issues.is_empty() && self.power.ok()
+    }
+    pub fn fmt_collisions(&self, n: usize) -> String {
+        let v: Vec<String> = self.collisions.iter().take(n).map(|(t, a, b)| format!("(({}, {}), '{}', '{}')", t.0, t.1, a, b)).collect();
+        format!("[{}]", v.join(", "))
+    }
+    pub fn fmt_issues(&self, n: usize) -> String {
+        let v: Vec<String> = self.issues.iter().take(n).map(|i| format!("'{}'", i.detail)).collect();
+        format!("[{}]", v.join(", "))
+    }
+    pub fn fmt_unpowered(&self, n: usize) -> String {
+        let v: Vec<String> = self.power.unpowered.iter().take(n).map(|t| format!("({}, {})", t.0, t.1)).collect();
+        format!("[{}]", v.join(", "))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Diff {
+    pub add: Vec<Entity>,
+    pub remove: Vec<Entity>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoveResult {
+    pub module: ModuleRec,
+    pub diff: Diff,
+    pub report: BusReport,
+    pub taps: Vec<TapRec>,
+    pub feeds: Vec<FeedRec>,
+    pub dropped_lanes: Vec<Lane>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddResult {
+    pub module: ModuleRec,
+    pub diff: Diff,
+    pub report: BusReport,
+    pub taps: Vec<TapRec>,
+    pub feeds: Vec<FeedRec>,
+    pub new_lanes: Vec<Lane>,
+    pub warnings: Vec<String>,
+}
+
+type EKey = (String, i64, i64, i64, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+
+fn ekey(e: &Entity) -> EKey {
+    (e.name.clone(), e.x, e.y, e.d, e.ug.clone(), e.recipe.clone(), e.in_prio.clone(), e.out_prio.clone(), e.filter.clone())
+}
+
+pub fn layout_diff(before: &Layout, after: &Layout) -> Diff {
+    let mut old: indexmap::IndexMap<EKey, &Entity> = indexmap::IndexMap::new();
+    for e in &before.entities {
+        old.insert(ekey(e), e);
+    }
+    let mut new: indexmap::IndexMap<EKey, &Entity> = indexmap::IndexMap::new();
+    for e in &after.entities {
+        new.insert(ekey(e), e);
+    }
+    Diff {
+        add: new.iter().filter(|(k, _)| !old.contains_key(*k)).map(|(_, e)| (*e).clone()).collect(),
+        remove: old.iter().filter(|(k, _)| !new.contains_key(*k)).map(|(_, e)| (*e).clone()).collect(),
+    }
+}
+
+/// 老存档迁移：电路条件格还是模块内坐标的，平移到世界坐标。
+pub fn fix_module_gates(st: &mut BusState) -> Vec<(String, Tile)> {
+    let mut fixed = Vec::new();
+    for m in st.modules.iter_mut().chain(st.detached.iter_mut()) {
+        let src: HashSet<Tile> = m.entities.iter().filter(|e| e.name == "storage-tank" || is_belt(&e.name)).flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+        let (mx, my) = (m.x, m.y);
+        for e in m.entities.iter_mut() {
+            if let Some((gx, gy, item, n)) = e.gate.clone() {
+                if !src.contains(&(gx, gy)) && src.contains(&(gx + mx, gy + my)) {
+                    e.gate = Some((gx + mx, gy + my, item, n));
+                    fixed.push((m.id.clone(), e.tile()));
+                }
+            }
+        }
+    }
+    fixed
+}
+
+/// 把布局平移到左上角 (0, 0)（端口也算进包围盒）。
+pub fn normalize(lay: &Layout) -> Layout {
+    let (mut x0, mut y0, _, _) = lay.bbox();
+    for p in &lay.ports {
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+    }
+    if (x0, y0) != (0, 0) {
+        lay.moved(-x0, -y0)
+    } else {
+        lay.clone()
+    }
+}
+
+fn dist(a: Tile, b: Tile) -> f64 {
+    (((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1)) as f64).sqrt()
+}
+
+fn info_f64(info: &Map, k: &str) -> f64 {
+    info.get(k).filter(|v| crate::core::utils::truthy(v)).and_then(crate::core::utils::as_f64).unwrap_or(0.0)
+}
+
+pub struct BusManager {
+    pub state: BusState,
+    pub data: Arc<GameData>,
+}
+
+impl BusManager {
+    pub fn new(state: BusState, data: Arc<GameData>) -> Self {
+        BusManager { state, data }
+    }
+
+    pub fn create(x0: i64, b: i64, items: &[String], belt: &str, corridor: i64, slot_gap: i64, pole: &str, supply: &indexmap::IndexMap<String, f64>, data: Arc<GameData>, trim_shared: bool) -> Result<BusManager> {
+        if corridor < 4 {
+            return Err(Error::Value("走廊至少 4 行（3 行可布线）".into()));
+        }
+        let mut st = BusState::new(x0, b);
+        st.corridor = corridor;
+        st.slot_gap = slot_gap;
+        st.belt = belt.into();
+        st.pole = pole.into();
+        st.trim_shared = trim_shared;
+        for (i, it) in items.iter().enumerate() {
+            st.lanes.push(Lane { index: i as i64, item: it.clone(), fc: x0, from_west: true, supply: supply.get(it).copied().unwrap_or(0.0), demand: 0.0, key: None, to_end: false, quota: false });
+        }
+        Ok(BusManager::new(st, data))
+    }
+
+    pub fn from_value(v: &Json, data: Arc<GameData>) -> Result<BusManager> {
+        let mut st: BusState = serde_json::from_value(v.clone()).map_err(|e| Error::Value(format!("总线状态解析失败：{}", e)))?;
+        fix_module_gates(&mut st);
+        Ok(BusManager::new(st, data))
+    }
+
+    pub fn from_json(raw: &str, data: Arc<GameData>) -> Result<BusManager> {
+        let v: Json = serde_json::from_str(raw)?;
+        Self::from_value(&v, data)
+    }
+
+    pub fn to_value(&self) -> Json {
+        serde_json::to_value(&self.state).unwrap_or(Value::Null)
+    }
+
+    pub fn to_json(&self) -> String {
+        dumps_indent(&self.to_value(), 1)
+    }
+
+    fn structures(&self, st: &BusState) -> Result<Vec<Structure>> {
+        let g = st.geom();
+        let mut out = Vec::new();
+        for t in &st.taps {
+            let mut structure = tap_structure(&g, &self.data, t.lane, t.x)?;
+            let is_bio = st.modules.iter().any(|m| m.id == t.module && m.kind == "sa_biochamber");
+            let has_east_tap = st.taps.iter().any(|other| other.lane == t.lane && other.x > t.x);
+            if t.share_output || (is_bio && has_east_tap) {
+                structure.entities[0].out_prio = None;
+            }
+            out.push(structure);
+        }
+        for f in &st.feeds {
+            out.push(feed_structure(&g, &self.data, f.lane, f.c)?);
+        }
+        Ok(out)
+    }
+
+    fn end(&self, st: &BusState, structs: &[Structure]) -> i64 {
+        let mut end = st.end_x;
+        for s in structs {
+            end = end.max(s.col + 2);
+        }
+        for cr in &st.crossings {
+            end = end.max(cr.col + 1);
+        }
+        end
+    }
+
+    /// 车道 + 取料口 + 汇入口。几何不成立时返回 BusGeometryError。
+    pub fn bus_entities(&self, st: &BusState, full: bool) -> Result<Vec<Entity>> {
+        let g = st.geom();
+        let d = &self.data;
+        let structs = self.structures(st)?;
+        let end = self.end(st, &structs);
+        let mut wins: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
+        for s in &structs {
+            for w in &s.windows {
+                wins.entry(w.lane).or_default().push((w.a, w.b));
+            }
+        }
+        for cr in &st.crossings {
+            for ln in &st.lanes {
+                if ln.index.div_euclid(GROUP) >= cr.groups && ln.fc <= cr.col {
+                    wins.entry(ln.index).or_default().push((cr.col, cr.col));
+                }
+            }
+        }
+        let mut ents = Vec::new();
+        for ln in &st.lanes {
+            let spl: Vec<i64> = st.taps.iter().filter(|t| t.lane == ln.index).map(|t| t.x).collect();
+            let mut lend = end;
+            let mut lwins: Vec<(i64, i64)> = wins.get(&ln.index).cloned().unwrap_or_default();
+            let own_gaps = st.lane_gaps.get(&ln.index).into_iter().flatten();
+            lwins.extend(st.gaps.iter().chain(own_gaps).copied()
+                .filter(|(a, b)| ln.fc < a - 1 && b + 1 <= end));
+            if ln.has_key() || (st.trimmed(ln) && !full) {
+                lend = st.key_end(ln);
+                let mut keep = Vec::new();
+                let mut sorted = lwins.clone();
+                sorted.sort();
+                for (a, b) in sorted {
+                    if b >= ln.fc && a - 1 <= lend {
+                        keep.push((a, b));
+                        lend = lend.max(b + 1);
+                    }
+                }
+                lwins = keep;
+            }
+            if st.aquilo_heat {
+                // On Aquilo, open aligned 1-tile underground crossing gates at x % 24 == 0
+                // along bus lanes (matching PipeRouter and belt_link gates) so heat-pipes can
+                // traverse north-south through east-west bus belts without detouring 100+ tiles.
+                let feed_cols: HashSet<i64> = st
+                    .feeds
+                    .iter()
+                    .filter(|f| f.lane == ln.index)
+                    .map(|f| f.c)
+                    .collect();
+                let lo = if ln.from_west { ln.fc + 1 } else { ln.fc + 2 };
+                let mut gx = (lo + 23).div_euclid(24) * 24;
+                while gx + 1 <= lend {
+                    let clear = !spl.iter().any(|&sx| (sx - gx).abs() <= 2)
+                        && !feed_cols.iter().any(|&fx| (fx - gx).abs() <= 2)
+                        && !lwins.iter().any(|&(a, b)| gx + 2 >= a && gx - 2 <= b);
+                    if clear {
+                        lwins.push((gx, gx));
+                    }
+                    gx += 24;
+                }
+            }
+            let lane_ents = lane_entities(&g, d, ln.index, ln.fc, lend, &lwins, &spl, ln.from_west)?;
+            let belts_at: HashSet<i64> = lane_ents.iter().filter(|e| is_belt(&e.name)).map(|e| e.x).collect();
+            for f in &st.feeds {
+                if f.lane == ln.index && f.c != ln.fc && !belts_at.contains(&f.c) {
+                    return Err(geom_err(format!("车道 {} 第 {} 列不是普通传送带，不能从侧面汇入", ln.index, f.c)));
+                }
+            }
+            if !ln.from_west && !st.feeds.iter().any(|f| f.lane == ln.index && f.c == ln.fc) {
+                return Err(geom_err(format!("车道 {} 没有起点汇入口", ln.index)));
+            }
+            ents.extend(lane_ents);
+        }
+        for s in structs {
+            ents.extend(s.entities);
+        }
+        Ok(ents)
+    }
+
+    fn full_layout_with_detached_gas_sink_spans(
+        &self,
+        st: &BusState,
+        full: bool,
+    ) -> Result<(Layout, Vec<(String, std::ops::Range<usize>)>)> {
+        let mut lay = Layout { name: "base".into(), ..Default::default() };
+        lay.entities = self.bus_entities(st, full)?;
+        for m in &st.modules {
+            lay.entities.extend(m.entities.iter().cloned());
+        }
+        let mut gas_sink_spans = Vec::new();
+        for m in &st.detached {
+            let start = lay.entities.len();
+            lay.entities.extend(m.entities.iter().cloned());
+            let end = lay.entities.len();
+            if m.kind == "gas_sink" {
+                gas_sink_spans.push((m.id.clone(), start..end));
+            }
+        }
+        for r in &st.routes {
+            lay.entities.extend(r.entities.iter().cloned());
+        }
+        lay.entities.extend(st.poles.iter().cloned());
+        for cr in &st.crossings {
+            lay.entities.extend(cr.entities.iter().cloned());
+        }
+        let g = st.geom();
+        for ln in &st.lanes {
+            if ln.from_west {
+                lay.ports.push(Port {
+                    kind: "in".into(),
+                    items: vec![ln.item.clone()],
+                    x: ln.fc,
+                    y: g.lane_row(ln.index),
+                    d: E,
+                    rate: ln.supply,
+                    name: format!("lane{}", ln.index),
+                    split: Default::default(),
+                    external: false,
+                });
+            }
+        }
+        for m in st.modules.iter().chain(st.detached.iter()) {
+            for p in &m.ports {
+                if m.external.contains(&p.name) {
+                    let mut q = p.clone();
+                    q.name = format!("{}:{}", m.id, p.name);
+                    lay.ports.push(q);
+                }
+            }
+        }
+        if !st.tier_map.is_empty() {
+            for e in lay.entities.iter_mut() {
+                if let Some(n) = st.tier_map.get(&e.name) {
+                    e.name = n.clone();
+                }
+            }
+        }
+        Ok((lay, gas_sink_spans))
+    }
+
+    pub fn full_layout_of(&self, st: &BusState, full: bool) -> Result<Layout> {
+        Ok(self.full_layout_with_detached_gas_sink_spans(st, full)?.0)
+    }
+
+    pub fn full_layout(&self) -> Result<Layout> {
+        self.full_layout_of(&self.state, false)
+    }
+
+    pub fn validate(&self, st: &BusState) -> BusReport {
+        let mut rep = BusReport::default();
+        let (lay, gas_sink_spans) = match self.full_layout_with_detached_gas_sink_spans(st, false) {
+            Ok(res) => res,
+            Err(e) if is_geom_err(&e) => {
+                rep.issues.push(Issue::new("bus_geometry", None, e.to_string()));
+                return rep;
+            }
+            Err(e) => {
+                rep.issues.push(Issue::new("bus_geometry", None, e.to_string()));
+                return rep;
+            }
+        };
+        for (t, a, b) in lay.collisions() {
+            rep.collisions.push((t, lay.entities[a].name.clone(), lay.entities[b].name.clone()));
+        }
+        let flow = simulate_flow(&lay, &self.data, None);
+        rep.issues.extend(flow.issues.iter().cloned());
+        let has_sa_only = lay.entities.iter().any(|e| is_sa_fluid_entity(&e.name) && !is_fluid_entity(&e.name));
+        if has_sa_only {
+            let fl: Vec<Entity> = lay.entities.iter().filter(|e| is_sa_fluid_entity(&e.name)).cloned().collect();
+            rep.issues.extend(check_sa_fluids(&fl, &self.data, true).issues);
+        } else if lay.entities.iter().any(|e| is_fluid_entity(&e.name)) {
+            let fl: Vec<Entity> = lay.entities.iter().filter(|e| is_fluid_entity(&e.name)).cloned().collect();
+            rep.issues.extend(check_fluids(&fl, &self.data, true).issues);
+        }
+        let in_gas_sink = |idx: usize| gas_sink_spans.iter().any(|(_, span)| span.contains(&idx));
+        let pl = Layout {
+            entities: lay
+                .entities
+                .iter()
+                .enumerate()
+                .filter(|(idx, e)| e.role != "robonet" && !in_gas_sink(*idx))
+                .map(|(_, e)| e.clone())
+                .collect(),
+            ..Default::default()
+        };
+        rep.power = check_power(&pl, &self.data, &[]);
+        for (mid, span) in &gas_sink_spans {
+            let gl = Layout {
+                entities: lay.entities[span.clone()]
+                    .iter()
+                    .filter(|e| e.role != "robonet")
+                    .cloned()
+                    .collect(),
+                ..Default::default()
+            };
+            let gp = check_power(&gl, &self.data, &[]);
+            rep.power.unpowered.extend(gp.unpowered);
+            if gp.components > 1 {
+                rep.issues.push(Issue::new(
+                    "gas_sink_power",
+                    None,
+                    format!("余气发电模块 {} 内部电网分裂为 {} 个分量", mid, gp.components),
+                ));
+            }
+        }
+        let g = st.geom();
+        let belt = st.belt_now();
+        let cap = self.data.belts.get(&belt).map(|b| b.items_per_s).unwrap_or(15.0);
+        for ln in &st.lanes {
+            let y = g.lane_row(ln.index);
+            let mut seen: std::collections::BTreeSet<String> = Default::default();
+            for e in &lay.entities {
+                if e.y == y && e.role == "bus-lane" {
+                    if let Some(v) = flow.belt_items.get(&format!("{},{}", e.x, e.y)) {
+                        seen.extend(v.iter().cloned());
+                    }
+                }
+            }
+            let extra: Vec<String> = seen.iter().filter(|s| **s != ln.item).cloned().collect();
+            rep.lane_items.insert(format!("{}:{}", ln.index, ln.item), seen.iter().cloned().collect());
+            if !extra.is_empty() {
+                rep.issues.push(Issue::new("lane_polluted", Some((ln.fc, y)), format!("车道 {} 混入 {}", ln.index, crate::geometry::templates::fluids::py_str_list(&extra))));
+            }
+            if ln.supply != 0.0 && ln.demand > ln.supply + 1e-9 {
+                rep.warnings.push(format!("车道 {}（{}）需求 {}/s 超过供给 {}/s", ln.index, ln.item, fmt_g(ln.demand, 6), fmt_g(ln.supply, 6)));
+            }
+            if ln.supply > cap + 1e-9 {
+                rep.warnings.push(format!("车道 {}（{}）供给 {}/s 超过一条 {}（{}/s）", ln.index, ln.item, fmt_g(ln.supply, 6), belt, fmt_g(cap, 6)));
+            } else if st.south_load(ln) > cap / 2.0 + 1e-9 {
+                rep.warnings.push(format!(
+                    "车道 {}（{}）侧挤进南侧的约 {}/s，超过半条 {}（{}/s），会堵汇入口",
+                    ln.index,
+                    ln.item,
+                    fmt_g(st.south_load(ln), 3),
+                    belt,
+                    fmt_g(cap / 2.0, 6)
+                ));
+            }
+        }
+        rep
+    }
+
+    pub fn next_slot_x(&self, st: &BusState, width: i64) -> i64 {
+        let mut x = if st.modules.is_empty() { st.x0 + 4 } else { st.modules.iter().map(|m| m.x + m.width).max().unwrap() + st.slot_gap };
+        let mut res = st.reserved.clone();
+        res.sort();
+        let mut moved = true;
+        while moved {
+            moved = false;
+            for (a, b) in &res {
+                if x < b + st.slot_gap && a - st.slot_gap < x + width {
+                    x = b + st.slot_gap;
+                    moved = true;
+                }
+            }
+        }
+        x
+    }
+
+    /// Slot x positions between existing modules that leave room for a module `width`
+    /// wide plus the usual gap on both sides, west to east. Reserved ranges are avoided.
+    /// Slots east of the last module are not included; `next_slot_x` covers those.
+    pub fn free_slots(&self, st: &BusState, width: i64) -> Vec<i64> {
+        let mut spans: Vec<(i64, i64)> = st.modules.iter().map(|m| (m.x, m.x + m.width)).collect();
+        spans.sort_unstable();
+        let first = st.x0 + 4;
+        let mut out = Vec::new();
+        let mut start = first;
+        for &(a, b) in &spans {
+            let x = start;
+            let fits = x + width + st.slot_gap <= a
+                && !st.reserved.iter().any(|(r0, r1)| x < r1 + st.slot_gap && r0 - st.slot_gap < x + width);
+            if fits {
+                out.push(x);
+            }
+            start = start.max(b + st.slot_gap);
+        }
+        out
+    }
+
+    pub fn reserve(&mut self, a: i64, b: i64) -> Result<()> {
+        if b <= a {
+            return Err(Error::Value("保留区间为空".into()));
+        }
+        self.state.reserved.push((a, b));
+        Ok(())
+    }
+
+    /// An imported lane for `item`: fed from outside at the bus head, so a district
+    /// link can reach it. Only a lane that is already purely imported takes the extra
+    /// supply; a lane a module here feeds gets nothing from outside, so raising its
+    /// supply would only change the ledger.
+    pub fn add_lane(&mut self, item: &str, supply: f64) -> Result<Lane> {
+        let imported = self.state.lanes.iter().position(|ln| {
+            ln.item == item && !ln.has_key() && ln.from_west
+                && !self.state.feeds.iter().any(|f| f.lane == ln.index)
+        });
+        if let Some(i) = imported {
+            self.state.lanes[i].supply += supply;
+            return Ok(self.state.lanes[i].clone());
+        }
+        let mut st = self.state.clone();
+        let lane = Lane { index: st.next_lane_index(), item: item.into(), fc: st.x0, from_west: true, supply, demand: 0.0, key: None, to_end: false, quota: false };
+        st.lanes.push(lane.clone());
+        let rep = self.validate(&st);
+        if !rep.ok() {
+            return Err(bus_err(format!("新增车道 {} 后校验不通过：{} {}", item, rep.fmt_issues(3), rep.fmt_collisions(3))));
+        }
+        self.state = st;
+        Ok(lane)
+    }
+
+    pub fn add_module(&mut self, module: &Layout, module_id: Option<&str>, kind: &str, x: Option<i64>) -> Result<AddResult> {
+        self.add_module_avoiding(module, module_id, kind, x, &HashSet::new())
+    }
+
+    pub fn add_module_avoiding(
+        &mut self,
+        module: &Layout,
+        module_id: Option<&str>,
+        kind: &str,
+        x: Option<i64>,
+        avoid_lanes: &HashSet<i64>,
+    ) -> Result<AddResult> {
+        let n_in = module.ports.iter().filter(|p| p.kind == "in").count();
+        let mut first: Option<Error> = None;
+        for order in 0..(if n_in >= 3 { 4 } else { 1 }) {
+            match self.add_module_once(module, module_id, kind, x, order, avoid_lanes) {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    let stop = !e.to_string().contains("找不到可行的取料口");
+                    if first.is_none() {
+                        first = Some(e);
+                    }
+                    if stop {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(first.unwrap())
+    }
+
+    fn in_order(ports: &[Port], order: usize) -> Vec<Port> {
+        let mut ins: Vec<Port> = ports.iter().filter(|p| p.kind == "in").cloned().collect();
+        if order == 0 || ins.is_empty() {
+            return ins;
+        }
+        if order == 1 {
+            let mid = ins.iter().map(|p| p.x as f64).sum::<f64>() / ins.len() as f64;
+            ins.sort_by(|a, b| ((a.x as f64 - mid).abs(), a.x).partial_cmp(&((b.x as f64 - mid).abs(), b.x)).unwrap());
+            return ins;
+        }
+        if order == 3 {
+            // 稳定降序：相等键保持原序
+            ins.sort_by(|a, b| b.x.cmp(&a.x));
+        } else {
+            ins.sort_by_key(|p| p.x);
+        }
+        ins
+    }
+
+    fn add_module_once(
+        &mut self,
+        module: &Layout,
+        module_id: Option<&str>,
+        kind: &str,
+        x: Option<i64>,
+        order: usize,
+        avoid_lanes: &HashSet<i64>,
+    ) -> Result<AddResult> {
+        let mut st = self.state.clone();
+        let mut m0 = normalize(module);
+        let (mut w, mut h) = m0.size();
+        for p in &m0.ports {
+            w = w.max(p.x + 1);
+        }
+        let mut sx = x.unwrap_or_else(|| self.next_slot_x(&st, w));
+        let sy = st.geom().slot_y();
+        if let Some(pi) = m0.entities.iter().position(|e| e.name == "cargo-landing-pad") {
+            let pe = m0.entities[pi].clone();
+            if (sx + pe.x).rem_euclid(2) != 0 {
+                sx += 1;
+            }
+            let mut target_y = pe.y.max(2);
+            if (sy + target_y).rem_euclid(2) != 0 {
+                target_y += 1;
+            }
+            if target_y != pe.y {
+                m0.entities[pi].y = target_y;
+                h = h.max(target_y + pe.h);
+            }
+        }
+        let placed = m0.moved(sx, sy);
+        let mid = module_id.map(|s| s.to_string()).unwrap_or_else(|| format!("m{}", st.modules.len() + 1));
+        if st.modules.iter().any(|m| m.id == mid) {
+            return Err(bus_err(format!("产线编号 {} 已存在", mid)));
+        }
+        let mut info = m0.info.clone();
+        info.shift_remove("spec");
+        let mkind = if !kind.is_empty() { kind.to_string() } else { m0.info.get("kind").map(crate::core::utils::as_str_lossy).unwrap_or_default() };
+        let rec = ModuleRec {
+            id: mid.clone(),
+            name: m0.name.clone(),
+            kind: mkind.clone(),
+            x: sx,
+            y: sy,
+            width: w,
+            height: h,
+            entities: placed.entities.clone(),
+            ports: placed.ports.clone(),
+            external: vec![],
+            warnings: m0.warnings.clone(),
+            info,
+        };
+        st.modules.push(rec);
+        let ri = st.modules.len() - 1;
+        let before = self.full_layout()?;
+        let lanes_before = st.lanes.len();
+        let (taps0, feeds0) = (st.taps.len(), st.feeds.len());
+        let mut warnings: Vec<String> = Vec::new();
+        let pending: Vec<Tile> = placed.ports.iter().map(|p| p.outside()).collect();
+        let cap = self.lane_cap(&st);
+        let minfo = &m0.info;
+        let tap_keys: Map = minfo.get("tap_keys").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let tap_from: Map = minfo.get("tap_from").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let lane_key = minfo.get("lane_key").filter(|v| crate::core::utils::truthy(v)).map(crate::core::utils::as_str_lossy);
+        let out_item = m0.ports.iter().find(|p| p.kind == "out" && p.items.len() == 1).map(|p| p.items[0].clone()).unwrap_or_default();
+        let feed_to = st.lane_by_ref(minfo.get("feed_to"), &out_item).map(|i| st.lanes[i].index);
+        let info_kind = minfo.get("kind").map(crate::core::utils::as_str_lossy).unwrap_or_default();
+        let eff_kind = if !kind.is_empty() { kind.to_string() } else { info_kind.clone() };
+        let has_quota = minfo.get("quota").map(|v| !v.is_null()).unwrap_or(false);
+        for p in Self::in_order(&placed.ports, order) {
+            let mut lanes: Vec<usize> = if p.items.len() == 1 && !p.external {
+                let key = tap_keys.get(&p.items[0]).map(crate::core::utils::as_str_lossy);
+                let mut candidates = st.lanes_of(&p.items[0], key.as_deref());
+                if key.is_none() && minfo.get("protect_quota_inputs") == Some(&Value::Bool(true)) {
+                    candidates.retain(|i| !st.lanes[*i].quota);
+                }
+                if key.is_some() && candidates.is_empty()
+                    && minfo.get("protect_quota_inputs") == Some(&Value::Bool(true))
+                {
+                    return Err(bus_err(format!("输入口 {} 找不到计划指定的专用车道", p.name)));
+                }
+                candidates
+            } else {
+                vec![]
+            };
+            if lanes.is_empty() {
+                st.modules[ri].external.push(p.name.clone());
+                let o = p.outside();
+                warnings.push(format!("输入口 {}（{}）总线上没有，需外部供料，位置 ({}, {})", p.name, p.items.join("+"), o.0, o.1));
+                continue;
+            }
+            if p.rate > cap + 1e-9 {
+                warnings.push(format!("输入口 {}（{}）要 {}/s，超过一条 {}（{}/s）", p.name, p.items[0], fmt_g(p.rate, 6), st.belt_now(), fmt_g(cap, 6)));
+            }
+            let pref = st.lane_by_ref(tap_from.get(&p.items[0]), &p.items[0]);
+            if !(pref.map(|i| st.lanes[i].quota).unwrap_or(false)) && eff_kind != "depot" {
+                let nq: Vec<usize> = lanes.iter().copied().filter(|i| !st.lanes[*i].quota).collect();
+                if !nq.is_empty() {
+                    lanes = nq;
+                }
+            }
+            let reserved: Vec<Tile> = pending.iter().copied().filter(|t| *t != p.outside()).collect();
+            let share_inputs = has_quota || minfo.get("share_inputs").map(crate::core::utils::truthy).unwrap_or(false);
+            let li = self.connect_tap_any(&mut st, ri, &p, &lanes, &reserved, pref, share_inputs, avoid_lanes)?;
+            let ln = &st.lanes[li];
+            if ln.supply != 0.0 && ln.supply - ln.demand < p.rate - 1e-9 {
+                warnings.push(format!(
+                    "输入口 {} 接在车道 {}（{}），余量 {}/s 不够 {}/s",
+                    p.name,
+                    ln.index,
+                    ln.item,
+                    fmt_g((ln.supply - ln.demand).max(0.0), 6),
+                    fmt_g(p.rate, 6)
+                ));
+            }
+            st.lanes[li].demand += p.rate;
+        }
+        let bus_outs: Vec<Port> = placed.ports.iter().filter(|p| p.kind == "out" && !p.external && p.items.len() == 1).cloned().collect();
+        let no_meter = minfo.get("no_meter").map(crate::core::utils::truthy).unwrap_or(false);
+        let want_quota = has_quota && !no_meter && bus_outs.len() == 1;
+        let to_end = minfo.get("to_end").map(crate::core::utils::truthy).unwrap_or(false);
+        for p in &placed.ports {
+            if p.kind != "out" {
+                continue;
+            }
+            if p.external {
+                st.modules[ri].external.push(p.name.clone());
+                continue;
+            }
+            if p.items.len() != 1 {
+                st.modules[ri].external.push(p.name.clone());
+                warnings.push(format!("输出口 {} 有多种产物 {}，没有接入总线", p.name, crate::geometry::templates::fluids::py_str_list(&p.items)));
+                continue;
+            }
+            let item_key = lane_key.clone().filter(|k| k.ends_with(&format!(":{}", p.items[0])));
+            let item_feed = feed_to.and_then(|idx| st.lane_idx(idx)).filter(|i| st.lanes[*i].item == p.items[0]);
+            let reserved: Vec<Tile> = pending.iter().copied().filter(|t| *t != p.outside()).collect();
+            self.connect_feed(&mut st, ri, p, &reserved, item_key.as_deref(), item_feed, to_end, want_quota, avoid_lanes)?;
+        }
+        let mut quota_done: HashSet<String> = HashSet::new();
+        if has_quota && !no_meter {
+            if bus_outs.len() == 1 {
+                let p = &bus_outs[0];
+                let grant = minfo.get("quota").and_then(crate::core::utils::as_i64).unwrap_or(0);
+                if let Some(w) = self.add_quota(&mut st, ri, p, grant)? {
+                    warnings.push(w);
+                    st.modules[ri].info.shift_remove("quota");
+                } else {
+                    quota_done.insert(p.name.clone());
+                }
+            } else {
+                warnings.push(format!("{} 有 {} 个总线输出口，不支持单一定额放行，已跳过", mid, bus_outs.len()));
+                st.modules[ri].info.shift_remove("quota");
+            }
+        }
+        let has_mr = minfo.get("meter_rate").map(crate::core::utils::truthy).unwrap_or(false) || minfo.get("meter_rates").map(crate::core::utils::truthy).unwrap_or(false);
+        if st.meter_out && quota_done.is_empty() && !no_meter && (to_end || has_mr) {
+            if let Some(Value::Object(mrm)) = minfo.get("meter_rates") {
+                for p in &bus_outs {
+                    let r = mrm.get(&p.items[0]).filter(|v| crate::core::utils::truthy(v)).and_then(crate::core::utils::as_f64).unwrap_or(0.0);
+                    if r > 0.0 {
+                        if let Some(w) = self.add_meter(&mut st, ri, p, None, Some(r))? {
+                            warnings.push(w);
+                        }
+                    }
+                }
+            } else if bus_outs.len() == 1 {
+                if let Some(w) = self.add_meter(&mut st, ri, &bus_outs[0], None, None)? {
+                    warnings.push(w);
+                }
+            } else if st.modules[ri].info.get("kind").and_then(|v| v.as_str()) != Some("sa_scrap_recycler") {
+                let target = minfo.get("product").map(crate::core::utils::as_str_lossy);
+                for p in &bus_outs {
+                    if target.as_deref().map(|t| !t.is_empty() && t == p.items[0]).unwrap_or(false) {
+                        if let Some(w) = self.add_meter(&mut st, ri, p, None, None)? {
+                            warnings.push(w);
+                        }
+                    }
+                }
+            }
+        }
+        self.extend_spine(&mut st)?;
+        let rep = self.validate(&st);
+        if !rep.ok() {
+            return Err(bus_err(format!(
+                "加入 {} 后校验不通过：碰撞 {}，问题 {}，未供电 {}，电网分量 {}",
+                mid,
+                rep.fmt_collisions(3),
+                rep.fmt_issues(5),
+                rep.fmt_unpowered(5),
+                rep.power.components
+            )));
+        }
+        let after = self.full_layout_of(&st, false)?;
+        let structs = self.structures(&st)?;
+        st.end_x = self.end(&st, &structs);
+        let diff = layout_diff(&before, &after);
+        let rec = st.modules[ri].clone();
+        let res = AddResult {
+            module: rec.clone(),
+            diff,
+            taps: st.taps[taps0..].to_vec(),
+            feeds: st.feeds[feeds0..].to_vec(),
+            new_lanes: st.lanes[lanes_before..].to_vec(),
+            warnings: warnings.into_iter().chain(rec.warnings.iter().cloned()).chain(rep.warnings.iter().cloned()).collect(),
+            report: rep,
+        };
+        self.state = st;
+        Ok(res)
+    }
+
+    /// 纯原版无损升级既有着陆台模块（如既有正式局已建好的 `p10:s63-landing`）：
+    /// 在 8×8 `cargo-landing-pad` 北沿空位原地增补过滤卸货机械臂 + 北出传送带 + 必要电杆，
+    /// 通过标准 `connect_feed` + `validate` 汇入主总线新车道；不拆除已有着陆台，不外扩模块宽深。
+    /// 若该物品已有出口则幂等返回空 diff。
+    pub fn add_landing_export(
+        &mut self,
+        module_id: &str,
+        item: &str,
+        rate: f64,
+        inserter: &str,
+        pole: &str,
+    ) -> Result<AddResult> {
+        use crate::geometry::templates::landing;
+
+        let Some(ri) = self
+            .state
+            .modules
+            .iter()
+            .position(|m| m.id == module_id && m.kind == "landing")
+        else {
+            return Err(bus_err(format!("总线上找不到着陆台模块 {module_id}")));
+        };
+        if self.state.modules[ri]
+            .ports
+            .iter()
+            .any(|p| p.kind == "out" && p.items.len() == 1 && p.items[0] == item)
+        {
+            let rep = self.validate(&self.state);
+            return Ok(AddResult {
+                module: self.state.modules[ri].clone(),
+                diff: Diff::default(),
+                taps: vec![],
+                feeds: vec![],
+                new_lanes: vec![],
+                warnings: vec![],
+                report: rep,
+            });
+        }
+        let Some(pad) = self.state.modules[ri]
+            .entities
+            .iter()
+            .find(|e| e.name == landing::PAD)
+            .cloned()
+        else {
+            return Err(bus_err(format!("着陆台模块 {module_id} 缺少 cargo-landing-pad")));
+        };
+        let slot_y = self.state.geom().slot_y();
+        if pad.y < slot_y + 2 {
+            return Err(bus_err(format!(
+                "着陆台 {module_id} 北侧不足 2 行空位（pad.y={}，slot_y={}），无法原位增补北出卸货臂",
+                pad.y, slot_y
+            )));
+        }
+        let belt_name = self.state.belt.clone();
+        let pole_name = if self.data.poles.contains_key(pole) {
+            pole.to_string()
+        } else {
+            self.state.pole.clone()
+        };
+        let ins_name = if self.data.inserter_of(inserter).is_some() {
+            inserter.to_string()
+        } else {
+            "inserter".to_string()
+        };
+        let before = self.full_layout()?;
+        let base_occ: HashSet<Tile> = before.occupancy().keys().copied().collect();
+        let mut last_err: Option<Error> = None;
+
+        for offset in landing::landing_export_column_offsets() {
+            let cx = pad.x + offset;
+            if cx < pad.x || cx >= pad.x + pad.w {
+                continue;
+            }
+            let ins_tile = (cx, pad.y - 1);
+            if base_occ.contains(&ins_tile)
+                || (slot_y..=(pad.y - 2)).any(|y| base_occ.contains(&(cx, y)))
+            {
+                continue;
+            }
+            let mut st = self.state.clone();
+            let mut added_ents: Vec<Entity> = Vec::new();
+            let mut ins = make(&self.data, &ins_name, cx, pad.y - 1, S)?.role("out");
+            ins.filter = Some(item.to_string());
+            added_ents.push(ins);
+            for y in (slot_y..=(pad.y - 2)).rev() {
+                added_ents.push(make(&self.data, &belt_name, cx, y, N)?.role("out"));
+            }
+            if landing::is_perishable_export(item)
+                && !st.modules[ri].entities.iter().any(|e| e.role == "spoilage")
+            {
+                let sp_ins = (pad.x - 1, pad.y + 3);
+                let sp_chest = (pad.x - 2, pad.y + 3);
+                if sp_ins.1 < pad.y + pad.h
+                    && !base_occ.contains(&sp_ins)
+                    && !base_occ.contains(&sp_chest)
+                {
+                    let mut sp = make(&self.data, &ins_name, sp_ins.0, sp_ins.1, E)?.role("spoilage");
+                    sp.filter = Some(landing::SPOILAGE.into());
+                    sp.spoil_priority = Some("spoiled-first".into());
+                    added_ents.push(sp);
+                    added_ents.push(make(&self.data, "steel-chest", sp_chest.0, sp_chest.1, N)?.role("spoilage"));
+                }
+            }
+            st.modules[ri].entities.extend(added_ents.iter().cloned());
+
+            let port_name = format!("out:{item}");
+            let port = Port::new("out", &port_name, vec![item.to_string()], cx, slot_y, N, rate);
+            st.modules[ri].ports.push(port.clone());
+
+            let lanes_before = st.lanes.len();
+            let feeds0 = st.feeds.len();
+            if let Err(e) = self.connect_feed(&mut st, ri, &port, &[], None, None, false, false, &HashSet::new()) {
+                last_err = Some(e);
+                continue;
+            }
+            if let Err(e) = self.extend_spine(&mut st) {
+                last_err = Some(e);
+                continue;
+            }
+
+            // 若新增机械臂尚未被既有电杆供电，在着陆台北沿空闲电杆位补 1–2 根电杆并入主电网。
+            let mut rep = self.validate(&st);
+            if !rep.power.ok() {
+                let mut cur_occ: HashSet<Tile> = match self.full_layout_of(&st, false) {
+                    Ok(lay) => lay.occupancy().keys().copied().collect(),
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+                let mut pole_xs: Vec<i64> = landing::landing_pole_column_offsets()
+                    .into_iter()
+                    .map(|off| pad.x + off)
+                    .chain(pad.x..(pad.x + pad.w))
+                    .collect();
+                let mut dedup = HashSet::new();
+                pole_xs.retain(|x| dedup.insert(*x));
+                let preferred_poles = landing::landing_pole_column_offsets();
+                pole_xs.sort_by_key(|px| (!preferred_poles.contains(&(px - pad.x)), (px - cx).abs()));
+                for px in pole_xs {
+                    let pt = (px, pad.y - 1);
+                    if cur_occ.contains(&pt) {
+                        continue;
+                    }
+                    let Ok(pe) = make(&self.data, &pole_name, px, pad.y - 1, N) else {
+                        continue;
+                    };
+                    if pe.tiles().any(|t| cur_occ.contains(&t)) {
+                        continue;
+                    }
+                    let pe = pe.role("power");
+                    st.modules[ri].entities.push(pe.clone());
+                    cur_occ.extend(pe.tiles());
+                    rep = self.validate(&st);
+                    if rep.ok() {
+                        break;
+                    }
+                    // 若未改善供电则撤回该电杆
+                    if rep.power.unpowered.contains(&ins_tile) && rep.power.components > 1 {
+                        st.modules[ri].entities.pop();
+                        for t in pe.tiles() {
+                            cur_occ.remove(&t);
+                        }
+                    }
+                }
+                if !rep.ok() {
+                    rep = self.validate(&st);
+                }
+            }
+            if !rep.ok() {
+                last_err = Some(bus_err(format!(
+                    "着陆台 {module_id} 增补 {item}（列 {cx}）后校验不通过：碰撞 {}，问题 {}，未供电 {}，电网分量 {}",
+                    rep.fmt_collisions(3),
+                    rep.fmt_issues(5),
+                    rep.fmt_unpowered(5),
+                    rep.power.components
+                )));
+                continue;
+            }
+            let after = self.full_layout_of(&st, false)?;
+            let structs = self.structures(&st)?;
+            st.end_x = self.end(&st, &structs);
+            let diff = layout_diff(&before, &after);
+            let rec = st.modules[ri].clone();
+            let res = AddResult {
+                module: rec.clone(),
+                diff,
+                taps: vec![],
+                feeds: st.feeds[feeds0..].to_vec(),
+                new_lanes: st.lanes[lanes_before..].to_vec(),
+                warnings: rep.warnings.clone(),
+                report: rep,
+            };
+            self.state = st;
+            return Ok(res);
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            bus_err(format!("着陆台 {module_id} 北沿已无可用空列供 {item} 增补卸货"))
+        }))
+    }
+
+    /// Take a module off the bus: its record, the taps and feeds that served it, and their
+    /// routes. Lane supply and demand drop by what the module gave or took. A lane that
+    /// only this module fed goes too; its row stays free, and the next new lane (a rebuilt
+    /// producer's) takes it back. Refused when another module still draws from such a
+    /// lane, or feeds into a lane this module started.
+    pub fn remove_module(&mut self, mid: &str) -> Result<RemoveResult> {
+        let mut st = self.state.clone();
+        let Some(ri) = st.modules.iter().position(|m| m.id == mid) else {
+            let ids: Vec<&str> = st.modules.iter().map(|m| m.id.as_str()).collect();
+            return Err(bus_err(format!("总线上没有产线 {}（现有：{}）", mid, ids.join(", "))));
+        };
+        let before = self.full_layout_of(&st, false)?;
+        let was_ok = self.validate(&st).ok();
+        let module = st.modules.remove(ri);
+        let taps: Vec<TapRec> = st.taps.iter().filter(|t| t.module == mid).cloned().collect();
+        let feeds: Vec<FeedRec> = st.feeds.iter().filter(|f| f.module == mid).cloned().collect();
+        st.taps.retain(|t| t.module != mid);
+        st.feeds.retain(|f| f.module != mid);
+        st.routes.retain(|r| r.module != mid);
+        for t in &taps {
+            if let Some(i) = st.lane_idx(t.lane) {
+                st.lanes[i].demand = (st.lanes[i].demand - t.rate).max(0.0);
+            }
+        }
+        for f in &feeds {
+            if let Some(i) = st.lane_idx(f.lane) {
+                st.lanes[i].supply = (st.lanes[i].supply - f.rate).max(0.0);
+            }
+        }
+        let mut dropped = HashSet::new();
+        for ln in &st.lanes {
+            if ln.from_west {
+                continue;
+            }
+            let others_feed = st.feeds.iter().any(|f| f.lane == ln.index);
+            if others_feed && feeds.iter().any(|f| f.lane == ln.index && f.c == ln.fc) {
+                return Err(bus_err(format!(
+                    "车道 {}（{}）由产线 {} 起头，后面还有别的产线汇入，暂不支持拆除它",
+                    ln.index, ln.item, mid
+                )));
+            }
+            if others_feed || !feeds.iter().any(|f| f.lane == ln.index) {
+                continue;
+            }
+            let users: Vec<&str> = st.taps.iter().filter(|t| t.lane == ln.index).map(|t| t.module.as_str()).collect();
+            if !users.is_empty() {
+                return Err(bus_err(format!(
+                    "车道 {}（{}）只有产线 {} 供料，产线 {} 还在取料；先拆这些下游产线",
+                    ln.index, ln.item, mid, users.join(", ")
+                )));
+            }
+            dropped.insert(ln.index);
+        }
+        let dropped_lanes: Vec<Lane> = st.lanes.iter().filter(|ln| dropped.contains(&ln.index)).cloned().collect();
+        st.lanes.retain(|ln| !dropped.contains(&ln.index));
+        let report = self.validate(&st);
+        if was_ok && !report.ok() {
+            return Err(bus_err(format!(
+                "拆除 {} 后校验不通过：碰撞 {}，问题 {}，未供电 {}，电网分量 {}",
+                mid,
+                report.fmt_collisions(3),
+                report.fmt_issues(5),
+                report.fmt_unpowered(5),
+                report.power.components
+            )));
+        }
+        let after = self.full_layout_of(&st, false)?;
+        let diff = layout_diff(&before, &after);
+        self.state = st;
+        Ok(RemoveResult { module, diff, report, taps, feeds, dropped_lanes })
+    }
+
+    /// 模块里定额放行要管的机械臂：(全部机械臂, 其中把 item 从机器放上传送带的出料机械臂)。
+    pub fn quota_inserters(&self, rec: &ModuleRec, item: &str) -> (Vec<Entity>, Vec<Entity>) {
+        let ins: Vec<Entity> = rec.entities.iter().filter(|e| self.data.inserter_of(&e.name).is_some() && e.gate.is_none() && e.role != "meter").cloned().collect();
+        let mut at: HashMap<Tile, &Entity> = HashMap::new();
+        for e in &rec.entities {
+            for t in e.tiles() {
+                at.insert(t, e);
+            }
+        }
+        let mut reads = Vec::new();
+        for e in &ins {
+            let r = self.data.inserter_of(&e.name).map(|s| s.reach).unwrap_or(1);
+            let (pick, drop) = (add(e.tile(), e.d, r), add(e.tile(), e.d, -r));
+            let (Some(m), Some(b)) = (at.get(&pick), at.get(&drop)) else { continue };
+            if !self.data.belts.contains_key(&b.name) {
+                continue;
+            }
+            let rcp = m.recipe.as_ref().and_then(|r| self.data.recipes.get(r));
+            if m.smelts.as_deref() == Some(item) || rcp.map(|r| r.products.iter().any(|p| p.name == item)).unwrap_or(false) {
+                reads.push(e.clone());
+            }
+        }
+        (ins, reads)
+    }
+
+    fn side_boxes(&self, st: &BusState, ri: usize) -> Vec<(i64, i64, i64, i64)> {
+        let rec = &st.modules[ri];
+        let mut boxes = vec![(rec.x, rec.y, rec.x + rec.width, rec.y + rec.height)];
+        let gx0 = rec.x - st.slot_gap + 1;
+        if gx0 < rec.x && !st.reserved.iter().any(|(a, b)| *a < rec.x && gx0 < *b) {
+            boxes.push((gx0, rec.y, rec.x + rec.width, rec.y + rec.height));
+        }
+        let ex0 = rec.x + rec.width;
+        let ex1 = ex0 + st.slot_gap - 1;
+        if ex1 > ex0
+            && !st.reserved.iter().any(|(a, b)| *a < ex1 && ex0 < *b)
+            && !st.modules.iter().enumerate().any(|(i, m)| i != ri && m.x < ex1 + 1 && ex0 < m.x + m.width)
+        {
+            boxes.push((rec.x, rec.y, ex1, rec.y + rec.height));
+        }
+        boxes
+    }
+
+    pub fn add_quota(&self, st: &mut BusState, ri: usize, p: &Port, grant: i64) -> Result<Option<String>> {
+        let rid = st.modules[ri].id.clone();
+        let Some(fi) = st.feeds.iter().position(|f| f.module == rid && f.port == p.name) else {
+            return Ok(Some(format!("{} 的 {} 口没接上总线，没装定额放行", rid, p.name)));
+        };
+        let item = p.items[0].clone();
+        let (gates, reads) = self.quota_inserters(&st.modules[ri], &item);
+        if reads.is_empty() {
+            return Ok(Some(format!("{} 里没找到把 {} 放上带子的机械臂，没装定额放行", rid, item)));
+        }
+        let lay = self.full_layout_of(st, false)?;
+        let occ: HashSet<Tile> = lay.entities.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+        let poles: Vec<Entity> = lay.entities.iter().filter(|e| self.data.poles.contains_key(&e.name)).cloned().collect();
+        let mut ents = None;
+        for bx in self.side_boxes(st, ri) {
+            ents = place_quota(&self.data, &occ, &poles, &gates, &reads, &item, grant, bx, &st.pole)?;
+            if ents.is_some() {
+                break;
+            }
+        }
+        let Some(ents) = ents else {
+            return Ok(Some(format!("{} 里摆不下定额放行的组合器（或机械臂之间电路线连不通），改按产率限速", rid)));
+        };
+        let rec = &mut st.modules[ri];
+        rec.entities.extend(ents.iter().cloned());
+        let mx = ents.iter().map(|e| e.x + e.w).max().unwrap();
+        if mx > rec.x + rec.width {
+            rec.width = mx - rec.x;
+        }
+        let cc = ents[1].center();
+        rec.info.insert("quota".into(), json!({"port": p.name, "item": item, "grant": grant, "const": [cc.0, cc.1]}));
+        let mr = info_f64(&rec.info, "meter_rate");
+        let fr_lane = st.feeds[fi].lane;
+        let fr_rate = st.feeds[fi].rate;
+        if let Some(li) = st.lane_idx(fr_lane) {
+            if mr > 0.0 && fr_rate > mr {
+                st.lanes[li].supply = (st.lanes[li].supply - (fr_rate - mr)).max(0.0);
+            }
+            let lidx = st.lanes[li].index;
+            if st.feeds.iter().all(|f| f.module == rid || f.lane != lidx) && !st.lanes[li].from_west {
+                st.lanes[li].quota = true;
+            }
+        }
+        if mr > 0.0 && fr_rate > mr {
+            st.feeds[fi].rate = mr;
+        }
+        Ok(None)
+    }
+
+    pub fn add_meter(&self, st: &mut BusState, ri: usize, p: &Port, extra_occ: Option<&HashSet<Tile>>, rate: Option<f64>) -> Result<Option<String>> {
+        let rid = st.modules[ri].id.clone();
+        let Some(fi) = st.feeds.iter().position(|f| f.module == rid && f.port == p.name) else { return Ok(None) };
+        let rec = &st.modules[ri];
+        let bus_out_n = rec.ports.iter().filter(|q| q.kind == "out" && !q.external && q.items.len() == 1).count();
+        let fr_rate = st.feeds[fi].rate;
+        let rate = match rate {
+            Some(r) => r,
+            None => {
+                if let Some(Value::Object(mm)) = rec.info.get("meter_rates").filter(|_| true) {
+                    if mm.contains_key(&p.items[0]) {
+                        mm.get(&p.items[0]).filter(|v| crate::core::utils::truthy(v)).and_then(crate::core::utils::as_f64).unwrap_or(0.0)
+                    } else if bus_out_n <= 1 || rec.info.get("product").map(crate::core::utils::as_str_lossy).as_deref() == Some(p.items[0].as_str()) {
+                        let mr = info_f64(&rec.info, "meter_rate");
+                        if mr != 0.0 { mr } else { fr_rate }
+                    } else {
+                        fr_rate
+                    }
+                } else if bus_out_n <= 1 || rec.info.get("product").map(crate::core::utils::as_str_lossy).as_deref() == Some(p.items[0].as_str()) {
+                    let mr = info_f64(&rec.info, "meter_rate");
+                    if mr != 0.0 { mr } else { fr_rate }
+                } else {
+                    fr_rate
+                }
+            }
+        };
+        if rate <= 0.0 {
+            return Ok(None);
+        }
+        let lay = self.full_layout_of(st, false)?;
+        let mut at: HashMap<Tile, &Entity> = HashMap::new();
+        for e in &lay.entities {
+            for t in e.tiles() {
+                at.insert(t, e);
+            }
+        }
+        let gate = [add1(p.tile(), p.d), p.tile()].into_iter().find(|t| at.get(t).map(|e| self.data.belts.contains_key(&e.name)).unwrap_or(false));
+        let Some(gate) = gate else {
+            return Ok(Some(format!("{} 出口外没有普通传送带，没装限速器，出口按机器产能出货", rid)));
+        };
+        let poles: Vec<Entity> = lay.entities.iter().filter(|e| self.data.poles.contains_key(&e.name)).cloned().collect();
+        let mut occ: HashSet<Tile> = at.keys().copied().collect();
+        if let Some(x) = extra_occ {
+            occ.extend(x.iter().copied());
+        }
+        let mut ents = None;
+        for bx in self.side_boxes(st, ri) {
+            ents = place_meter(&self.data, &occ, &poles, gate, &p.items[0], rate, bx, &st.pole)?;
+            if ents.is_some() {
+                break;
+            }
+        }
+        let Some(ents) = ents else {
+            return Ok(Some(format!("{} 模块里和两侧空隙里都没有空位放出口限速器，出口按机器产能出货", rid)));
+        };
+        let rec = &mut st.modules[ri];
+        rec.entities.extend(ents.iter().cloned());
+        let mx = ents.iter().map(|e| e.x + e.w).max().unwrap();
+        if mx > rec.x + rec.width {
+            rec.width = mx - rec.x;
+        }
+        let mr = meter_rate(ents[0].meter.as_ref().unwrap().inc);
+        let entry = json!({"port": p.name, "rate": mr, "belt": [gate.0, gate.1]});
+        let prev_meter = rec.info.get("meter").cloned();
+        rec.info.insert("meter".into(), entry.clone());
+        if bus_out_n > 1 || rec.info.contains_key("meters") {
+            let mut meters: Map = rec.info.get("meters").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+            if let Some(pm) = prev_meter.filter(|v| v.is_object()) {
+                let pp = pm.key("port").map(crate::core::utils::as_str_lossy).unwrap_or_default();
+                if !meters.contains_key(&pp) {
+                    meters.insert(pp, pm.clone());
+                }
+            }
+            meters.insert(p.name.clone(), entry);
+            rec.info.insert("meters".into(), Value::Object(meters));
+        }
+        if fr_rate > mr {
+            let lane = st.feeds[fi].lane;
+            if let Some(li) = st.lane_idx(lane) {
+                st.lanes[li].supply = (st.lanes[li].supply - (fr_rate - mr)).max(0.0);
+            }
+            st.feeds[fi].rate = mr;
+        }
+        Ok(None)
+    }
+
+    pub fn add_detached(&mut self, module: &Layout, module_id: &str, kind: &str, x: i64, y: i64, extra: &[Entity]) -> Result<AddResult> {
+        let mut st = self.state.clone();
+        let m0 = normalize(module);
+        let (mut w, mut h) = m0.size();
+        for p in &m0.ports {
+            w = w.max(p.x + 1);
+            h = h.max(p.y + 1);
+        }
+        let placed = m0.moved(x, y);
+        if st.modules.iter().chain(st.detached.iter()).any(|m| m.id == module_id) {
+            return Err(bus_err(format!("产线编号 {} 已存在", module_id)));
+        }
+        let mut info = m0.info.clone();
+        info.shift_remove("spec");
+        info.insert("detached".into(), json!(true));
+        let mut ents = placed.entities.clone();
+        ents.extend(extra.iter().cloned());
+        let rec = ModuleRec {
+            id: module_id.into(),
+            name: m0.name.clone(),
+            kind: if !kind.is_empty() { kind.into() } else { m0.info.get("kind").map(crate::core::utils::as_str_lossy).unwrap_or_default() },
+            x,
+            y,
+            width: w,
+            height: h,
+            entities: ents,
+            ports: placed.ports.clone(),
+            external: placed.ports.iter().map(|p| p.name.clone()).collect(),
+            warnings: m0.warnings.clone(),
+            info,
+        };
+        let before = self.full_layout()?;
+        st.detached.push(rec.clone());
+        let rep = self.validate(&st);
+        if !rep.ok() {
+            return Err(bus_err(format!(
+                "总线外放 {} 校验不通过：碰撞 {}，问题 {}，未供电 {}，电网分量 {}",
+                module_id,
+                rep.fmt_collisions(3),
+                rep.fmt_issues(5),
+                rep.fmt_unpowered(5),
+                rep.power.components
+            )));
+        }
+        let diff = layout_diff(&before, &self.full_layout_of(&st, false)?);
+        self.state = st;
+        Ok(AddResult { warnings: rec.warnings.clone(), module: rec, diff, report: rep, taps: vec![], feeds: vec![], new_lanes: vec![] })
+    }
+
+    fn route_bounds(&self, st: &BusState, a: i64, b: i64) -> (i64, i64, i64, i64) {
+        let (r0, r1) = st.geom().corridor_rows();
+        (a.min(b) - SEARCH_SPAN, r0, a.max(b) + SEARCH_SPAN, r1)
+    }
+
+    fn conflicts(&self, base: &Layout, res: &RouteResult) -> Vec<Tile> {
+        let mut ents = base.entities.clone();
+        ents.extend(res.entities.iter().cloned());
+        let lay = Layout::with_entities(ents);
+        let n0 = base.entities.len();
+        let mut bad: Vec<Tile> = lay.collisions().into_iter().filter(|(_, a, b)| *a >= n0 || *b >= n0).map(|(t, _, _)| t).collect();
+        let (_, before) = underground_pairs(base, &self.data);
+        let (_, issues) = underground_pairs(&lay, &self.data);
+        let old: HashSet<(String, Option<Tile>)> = before.iter().map(|i| (i.kind.clone(), i.at)).collect();
+        let route_tiles: HashSet<Tile> = res.entities.iter().map(|e| e.tile()).collect();
+        for i in issues {
+            if old.contains(&(i.kind.clone(), i.at)) || i.at.is_none() {
+                continue;
+            }
+            let at = i.at.unwrap();
+            if route_tiles.contains(&at) {
+                bad.push(at);
+            } else {
+                bad.extend(res.entities.iter().filter(|e| is_ug(&e.name) && (e.x == at.0 || e.y == at.1)).map(|e| e.tile()));
+            }
+        }
+        bad
+    }
+
+    fn try_structure(&self, st: &BusState) -> Option<Layout> {
+        let lay = self.full_layout_of(st, true).ok()?;
+        if st.trim_shared && self.full_layout_of(st, false).is_err() {
+            return None;
+        }
+        if !lay.collisions().is_empty() {
+            return None;
+        }
+        let (_, issues) = underground_pairs(&lay, &self.data);
+        if issues.is_empty() {
+            Some(lay)
+        } else {
+            None
+        }
+    }
+
+    fn route(&self, st: &BusState, base: &Layout, start: Tile, d_in: i64, goal: Tile, goal_dir: i64, reserved: &[Tile]) -> Option<RouteResult> {
+        let blocked: FxSet<Tile> = reserved.iter().copied().collect();
+        let v = |r: &RouteResult| self.conflicts(base, r);
+        route_with_retry(&self.data, &st.belt, &base.entities, self.route_bounds(st, start.0, goal.0), start, d_in, goal, goal_dir, &blocked, Some(&v), 8, true).ok()
+    }
+
+    pub fn lane_cap(&self, st: &BusState) -> f64 {
+        self.data.belts.get(&st.belt_now()).map(|b| b.items_per_s).unwrap_or(15.0)
+    }
+
+    fn spare(ln: &Lane) -> f64 {
+        if ln.supply == 0.0 {
+            f64::INFINITY
+        } else {
+            ln.supply - ln.demand
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_tap_any(
+        &self,
+        st: &mut BusState,
+        ri: usize,
+        p: &Port,
+        lanes: &[usize],
+        reserved: &[Tile],
+        pref: Option<usize>,
+        share_output: bool,
+        avoid_lanes: &HashSet<i64>,
+    ) -> Result<usize> {
+        let mut order: Vec<usize> = lanes.to_vec();
+        if !avoid_lanes.is_empty() {
+            let allowed: Vec<usize> = order
+                .iter()
+                .copied()
+                .filter(|i| !avoid_lanes.contains(&st.lanes[*i].index))
+                .collect();
+            if !allowed.is_empty() {
+                order = allowed;
+            }
+        }
+        order.sort_by(|a, b| {
+            let (la, lb) = (&st.lanes[*a], &st.lanes[*b]);
+            let ka = (Self::spare(la) < p.rate - 1e-9, -Self::spare(la), la.index);
+            let kb = (Self::spare(lb) < p.rate - 1e-9, -Self::spare(lb), lb.index);
+            ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        if let Some(pf) = pref {
+            if order.contains(&pf) && Self::spare(&st.lanes[pf]) >= p.rate - 1e-9 {
+                order.retain(|x| *x != pf);
+                order.insert(0, pf);
+            }
+        }
+        let mut last = None;
+        for li in order {
+            match self.connect_tap(st, ri, p, li, reserved, share_output) {
+                Ok(()) => return Ok(li),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap())
+    }
+
+    fn connect_tap(&self, st: &mut BusState, ri: usize, p: &Port, li: usize, reserved: &[Tile], share_output: bool) -> Result<()> {
+        let px = p.x;
+        let lane = st.lanes[li].clone();
+        let lo = if lane.from_west { lane.fc + 1 } else { lane.fc + 2 };
+        let mut cands: Vec<i64> = ((px - 1 - SEARCH_SPAN)..=(px - 1 + SEARCH_SPAN)).filter(|x| *x >= lo).collect();
+        cands.sort_by_key(|x| ((x + 1 - px).abs(), x + 1 > px));
+        let rid = st.modules[ri].id.clone();
+        for x in cands {
+            st.taps.push(TapRec {
+                lane: lane.index, x, module: rid.clone(), port: p.name.clone(),
+                rate: p.rate, share_output: (share_output || (lane.supply > 0.0 && lane.supply < p.rate - 1e-9)) && !lane.has_key(),
+            });
+            if let Some(base) = self.try_structure(st) {
+                let s = tap_structure(&st.geom(), &self.data, lane.index, x)?;
+                if let Some(res) = self.route(st, &base, s.corridor_tile, S, p.outside(), S, reserved) {
+                    st.routes.push(RouteRec { module: rid.clone(), port: p.name.clone(), entities: res.entities });
+                    return Ok(());
+                }
+            }
+            st.taps.pop();
+        }
+        Err(bus_err(format!("产线 {} 的输入口 {}（{}）在第 {} 列附近找不到可行的取料口和路线", rid, p.name, p.items[0], px)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_feed(
+        &self,
+        st: &mut BusState,
+        ri: usize,
+        p: &Port,
+        reserved: &[Tile],
+        key: Option<&str>,
+        pref: Option<usize>,
+        to_end: bool,
+        quota: bool,
+        avoid_lanes: &HashSet<i64>,
+    ) -> Result<()> {
+        let item = p.items[0].clone();
+        let px = p.x;
+        let cap = self.lane_cap(st);
+        let mut fits: Vec<usize> = st
+            .lanes_of(&item, key)
+            .into_iter()
+            .filter(|i| {
+                let ln = &st.lanes[*i];
+                !avoid_lanes.contains(&ln.index)
+                    && !(pref != Some(*i)
+                        && st.trimmed(ln)
+                        && Self::spare(ln) <= 1e-9
+                        && st.key_end(ln) < px)
+                    && ln.supply + p.rate <= cap + 1e-9
+                    && st.south_load(ln) + p.rate <= cap / 2.0 + 1e-9
+            })
+            .collect();
+        if quota {
+            fits.clear();
+        } else {
+            fits.retain(|i| !st.lanes[*i].quota);
+        }
+        fits.sort_by(|a, b| {
+            let (la, lb) = (&st.lanes[*a], &st.lanes[*b]);
+            (-Self::spare(la), la.index).partial_cmp(&(-Self::spare(lb), lb.index)).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        if let Some(pf) = pref {
+            if fits.contains(&pf) {
+                fits.retain(|x| *x != pf);
+                fits.insert(0, pf);
+            }
+        }
+        let mut cands: Vec<i64> = ((px - SEARCH_SPAN)..=(px + SEARCH_SPAN)).collect();
+        cands.sort_by_key(|c| ((c - px).abs(), *c > px));
+        let mut attempts: Vec<(Option<usize>, i64)> = Vec::new();
+        for li in &fits {
+            let fc = st.lanes[*li].fc;
+            attempts.extend(cands.iter().filter(|c| **c > fc).map(|c| (Some(*li), *c)));
+        }
+        attempts.extend(cands.iter().filter(|c| **c >= st.x0 + 2).map(|c| (None, *c)));
+        let rid = st.modules[ri].id.clone();
+        for (li, c) in attempts {
+            let target = match li {
+                Some(i) => i,
+                None => {
+                    st.lanes.push(Lane { index: st.next_lane_index(), item: item.clone(), fc: c, from_west: false, supply: p.rate, demand: 0.0, key: key.map(|k| k.to_string()), to_end: false, quota: false });
+                    st.lanes.len() - 1
+                }
+            };
+            let tindex = st.lanes[target].index;
+            st.feeds.push(FeedRec { lane: tindex, c, module: rid.clone(), port: p.name.clone(), rate: p.rate });
+            if let Some(base) = self.try_structure(st) {
+                let s = feed_structure(&st.geom(), &self.data, tindex, c)?;
+                if let Some(res) = self.route(st, &base, p.outside(), N, s.corridor_tile, N, reserved) {
+                    st.routes.push(RouteRec { module: rid.clone(), port: p.name.clone(), entities: res.entities });
+                    if li.is_some() {
+                        st.lanes[target].supply += p.rate;
+                    }
+                    st.lanes[target].to_end = st.lanes[target].to_end || to_end;
+                    return Ok(());
+                }
+            }
+            st.feeds.pop();
+            if li.is_none() {
+                st.lanes.pop();
+            }
+        }
+        Err(bus_err(format!("产线 {} 的输出口 {}（{}）找不到可行的汇入口和路线", rid, p.name, item)))
+    }
+
+    // ---- 穿越口 ----
+
+    pub fn default_cross_stub(&self, st: &BusState) -> i64 {
+        1.max(st.cross_stub_groups) * GROUP_PITCH
+    }
+
+    pub fn cross_candidates(&self, st: &BusState) -> Vec<i64> {
+        if st.lanes.is_empty() {
+            return vec![];
+        }
+        let mut mods: Vec<&ModuleRec> = st.modules.iter().collect();
+        mods.sort_by_key(|m| m.x);
+        let mut used: HashSet<i64> = st.crossings.iter().map(|c| c.col).collect();
+        used.extend(st.taps.iter().map(|t| t.x));
+        used.extend(st.taps.iter().map(|t| t.x + 1));
+        used.extend(st.feeds.iter().map(|f| f.c));
+        let gap_hit = |c: i64| {
+            st.gaps
+                .iter()
+                .chain(st.lane_gaps.values().flatten())
+                .any(|(a, b)| a - 1 <= c && c <= b + 1)
+        };
+        let ok = |c: i64| !used.contains(&c) && !st.reserved.iter().any(|(r0, r1)| *r0 <= c && c < *r1) && !gap_hit(c);
+        let mut out = Vec::new();
+        for w in mods.windows(2) {
+            for c in (w[0].x + w[0].width)..w[1].x {
+                if ok(c) {
+                    out.push(c);
+                }
+            }
+        }
+        let first_x = mods.first().map(|m| m.x).unwrap_or_else(|| self.next_slot_x(st, 1));
+        for c in (st.x0 + 1)..first_x {
+            if ok(c) && !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    pub fn crossing_stub_shortfalls(&self, st: &BusState, extra_lanes: i64) -> Vec<Json> {
+        let total = st.rows() + extra_lanes.max(0);
+        if total <= 0 || st.crossings.is_empty() {
+            return vec![];
+        }
+        let max_group = (total - 1).div_euclid(GROUP);
+        let b = st.b;
+        let headroom = 1.max(st.cross_stub_groups);
+        let mut out = Vec::new();
+        for cr in &st.crossings {
+            if max_group < cr.groups {
+                continue;
+            }
+            let top_ug_y = b - GROUP_PITCH * (cr.groups - 1) - 5;
+            let cur_stub = top_ug_y - (cr.top.1 + 1);
+            let min_above = max_group - cr.groups + 1;
+            let need_stub = min_above * GROUP_PITCH;
+            if cur_stub < need_stub {
+                let target_above = min_above + (headroom - 1).max(0);
+                let target_stub = need_stub.max(target_above * GROUP_PITCH);
+                out.push(json!({
+                    "id": cr.id, "col": cr.col, "fluid": cr.fluid, "groups": cr.groups, "max_group": max_group,
+                    "cur_stub": cur_stub, "need_stub": need_stub, "target_stub": target_stub, "deficit": need_stub - cur_stub,
+                    "cur_top": [cr.top.0, cr.top.1], "need_top": [cr.col, top_ug_y - need_stub - 1], "target_top": [cr.col, top_ug_y - target_stub - 1],
+                }));
+            }
+        }
+        out
+    }
+
+    fn fluid_ok(&self, lay: &Layout) -> bool {
+        let has_sa = lay.entities.iter().any(|e| is_sa_fluid_entity(&e.name) && !is_fluid_entity(&e.name));
+        let fl = if has_sa {
+            check_sa_fluids(&lay.entities.iter().filter(|e| is_sa_fluid_entity(&e.name)).cloned().collect::<Vec<_>>(), &self.data, false)
+        } else {
+            check_fluids(&lay.entities.iter().filter(|e| is_fluid_entity(&e.name)).cloned().collect::<Vec<_>>(), &self.data, false)
+        };
+        fl.issues.is_empty()
+    }
+
+    pub fn plan_extend_crossing(&self, col: i64, new_stub: i64) -> Result<Option<(CrossRec, Vec<Entity>)>> {
+        let Some(idx) = self.state.crossings.iter().position(|c| c.col == col) else { return Ok(None) };
+        let old = self.state.crossings[idx].clone();
+        let mut st = self.state.clone();
+        let g = st.geom();
+        let b = g.b;
+        let top_ug_y = b - GROUP_PITCH * (old.groups - 1) - 5;
+        let cur_stub = top_ug_y - (old.top.1 + 1);
+        if new_stub <= cur_stub {
+            return Ok(Some((old, vec![])));
+        }
+        let new_top_y = top_ug_y - new_stub - 1;
+        let mut added_line = Vec::new();
+        for y in (new_top_y + 1)..=old.top.1 {
+            if let Some(f) = &old.fluid {
+                added_line.push(make(&self.data, PIPE, col, y, N)?.role(&fluid_role(f)));
+            } else {
+                added_line.push(make(&self.data, &g.belt, col, y, S)?.role("bus-cross"));
+            }
+        }
+        let more = if new_stub > GROUP_PITCH { (new_stub - GROUP_PITCH + GROUP_PITCH - 1).div_euclid(GROUP_PITCH) } else { 0 };
+        let have: HashSet<Tile> = old.entities.iter().filter(|e| self.data.poles.contains_key(&e.name)).map(|e| e.tile()).collect();
+        let reach = self.data.poles.get(&st.pole).map(|p| p.wire_distance).unwrap_or(7.5) - 1e-9;
+        let mut pcs = vec![old.anchor.0];
+        pcs.extend([col + 1, col - 1, col + 2, col - 2].into_iter().filter(|p| *p != old.anchor.0));
+        for pc in pcs {
+            let want: Vec<Tile> = (0..(old.groups + 1 + more)).map(|gg| (pc, b - GROUP_PITCH * gg - 5)).collect();
+            let newp: Vec<Tile> = want.into_iter().filter(|t| !have.contains(t) && t.1 < old.anchor.1).collect();
+            if let Some(f) = newp.first() {
+                if dist(*f, old.anchor) > reach {
+                    continue;
+                }
+            }
+            let mut added = added_line.clone();
+            for t in &newp {
+                added.push(make(&self.data, &st.pole, t.0, t.1, N)?.role("power"));
+            }
+            let mut cr = old.clone();
+            cr.entities.extend(added.iter().cloned());
+            cr.top = (col, new_top_y);
+            cr.anchor = newp.last().copied().unwrap_or(old.anchor);
+            st.crossings[idx] = cr.clone();
+            let Some(trial) = self.try_structure(&st) else { continue };
+            if old.fluid.is_some() && !self.fluid_ok(&trial) {
+                continue;
+            }
+            return Ok(Some((cr, added)));
+        }
+        Ok(None)
+    }
+
+    pub fn update_crossing(&mut self, rec: CrossRec) -> Result<()> {
+        for cr in self.state.crossings.iter_mut() {
+            if cr.col == rec.col {
+                *cr = rec;
+                return Ok(());
+            }
+        }
+        Err(bus_err(format!("第 {} 列没有已登记的穿越口", rec.col)))
+    }
+
+    fn plan_cross_generic(&self, c: i64, cid: &str, fluid: Option<&str>, stub: Option<i64>) -> Result<Option<CrossRec>> {
+        let mut st = self.state.clone();
+        if st.lanes.is_empty() || st.crossings.iter().any(|cr| cr.col == c) {
+            return Ok(None);
+        }
+        if let Some(f) = fluid {
+            if st.crossings.iter().any(|cr| (cr.col - c).abs() <= 1 && cr.fluid.as_deref().map(|x| !x.is_empty() && x != f).unwrap_or(false)) {
+                return Ok(None);
+            }
+        }
+        let g = st.geom();
+        let groups = (st.rows() - 1).div_euclid(GROUP) + 1;
+        let use_stub = stub.unwrap_or_else(|| self.default_cross_stub(&st));
+        let built = match fluid {
+            None => cross_entities(&g, &self.data, c, groups, use_stub),
+            Some(f) => pipe_cross_entities(&g, &self.data, c, groups, f, use_stub),
+        };
+        let (body, top, exit) = match built {
+            Ok(x) => x,
+            Err(e) if is_geom_err(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Ok(lay) = self.full_layout_of(&st, true) else { return Ok(None) };
+        let mut occ: HashSet<Tile> = lay.occupancy().keys().copied().collect();
+        occ.extend(body.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()));
+        let reach = self.data.poles.get(&st.pole).map(|p| p.wire_distance).unwrap_or(7.5) - 1e-9;
+        let spine: Vec<Tile> = st.poles.iter().map(|e| (e.x, e.y)).collect();
+        let (r0, r1) = g.corridor_rows();
+        let b = g.b;
+        let more = if use_stub > GROUP_PITCH { (use_stub - GROUP_PITCH + GROUP_PITCH - 1).div_euclid(GROUP_PITCH) } else { 0 };
+        for pc in [c + 1, c - 1, c + 2, c - 2] {
+            let chain: Vec<Tile> = (0..(groups + 1 + more)).map(|gg| (pc, b - GROUP_PITCH * gg - 5)).collect();
+            if chain.iter().any(|t| occ.contains(t)) {
+                continue;
+            }
+            let low = chain[0];
+            let mut link: Vec<Tile> = Vec::new();
+            if !spine.is_empty() && !spine.iter().any(|p| dist(low, *p) <= reach) {
+                let mut cands: Vec<Tile> = Vec::new();
+                for x in (c - 4)..(c + 5) {
+                    for r in r0..=r1 {
+                        let t = (x, r);
+                        if !occ.contains(&t) && dist(low, t) <= reach && spine.iter().any(|p| dist(t, *p) <= reach) {
+                            cands.push(t);
+                        }
+                    }
+                }
+                let Some(best) = cands.into_iter().min_by(|a, b2| (dist(low, *a), *a).partial_cmp(&(dist(low, *b2), *b2)).unwrap()) else { continue };
+                link.push(best);
+            }
+            let mut ents = body.clone();
+            for t in chain.iter().chain(link.iter()) {
+                ents.push(make(&self.data, &st.pole, t.0, t.1, N)?.role("power"));
+            }
+            let rec = CrossRec { id: cid.into(), col: c, groups, entities: ents, top, exit, anchor: *chain.last().unwrap(), fluid: fluid.map(|f| f.to_string()) };
+            st.crossings.push(rec.clone());
+            let Some(trial) = self.try_structure(&st) else {
+                st.crossings.pop();
+                continue;
+            };
+            if fluid.is_some() && !self.fluid_ok(&trial) {
+                st.crossings.pop();
+                continue;
+            }
+            return Ok(Some(rec));
+        }
+        Ok(None)
+    }
+
+    pub fn plan_crossing(&self, c: i64, cid: &str, stub: Option<i64>) -> Result<Option<CrossRec>> {
+        self.plan_cross_generic(c, cid, None, stub)
+    }
+
+    pub fn plan_pipe_crossing(&self, c: i64, cid: &str, fluid: &str, stub: Option<i64>) -> Result<Option<CrossRec>> {
+        self.plan_cross_generic(c, cid, Some(fluid), stub)
+    }
+
+    pub fn commit_crossing(&mut self, rec: CrossRec) -> Result<()> {
+        if self.state.crossings.iter().any(|cr| cr.col == rec.col) {
+            return Err(bus_err(format!("第 {} 列已经有穿越口", rec.col)));
+        }
+        self.state.crossings.push(rec);
+        Ok(())
+    }
+
+    /// 沿走廊补电线杆，并保证每个产线的电网接到主干上。已有的杆不动。
+    pub fn extend_spine(&self, st: &mut BusState) -> Result<()> {
+        let d = &self.data;
+        if st.modules.is_empty() {
+            return Ok(());
+        }
+        let lay = self.full_layout_of(st, true)?;
+        let mut occ: HashSet<Tile> = lay.occupancy().keys().copied().collect();
+        let (r0, r1) = st.geom().corridor_rows();
+        let mid = (r0 + r1).div_euclid(2);
+        let mut rows: Vec<i64> = (r0..=r1).collect();
+        rows.sort_by_key(|r| ((r - mid).abs(), *r));
+        let reach = d.poles.get(&st.pole).map(|p| p.wire_distance).unwrap_or(7.5);
+        let x_lo = st.modules.iter().map(|m| m.x).min().unwrap();
+        let x_hi = st.modules.iter().map(|m| m.x + m.width - 1).max().unwrap();
+        let have: Vec<Tile> = st.poles.iter().map(|e| (e.x, e.y)).collect();
+        let hole: HashSet<i64> = st.gaps.iter().flat_map(|(a, b)| *a..=*b).collect();
+        let mut stations: Vec<(Tile, bool)> = Vec::new();
+        for x in x_lo..=x_hi {
+            if hole.contains(&x) {
+                continue;
+            }
+            // 同列多根杆时取最先登记的那根，结果与哈希顺序无关
+            if let Some(t) = have.iter().find(|t| t.0 == x) {
+                stations.push((*t, true));
+                continue;
+            }
+            if let Some(r) = rows.iter().find(|r| !occ.contains(&(x, **r))) {
+                stations.push(((x, *r), false));
+            }
+        }
+        let mut last: Option<Tile> = None;
+        for i in 0..stations.len() {
+            let (t, exists) = stations[i];
+            if exists {
+                last = Some(t);
+                continue;
+            }
+            let nxt = stations.get(i + 1).map(|s| s.0);
+            if last.is_none() || nxt.is_none() || dist(last.unwrap(), nxt.unwrap()) > reach - 1e-9 {
+                st.poles.push(make(d, &st.pole, t.0, t.1, N)?.role("power"));
+                occ.insert(t);
+                last = Some(t);
+            }
+        }
+        for mi in 0..st.modules.len() {
+            let mpoles: Vec<Entity> = st.modules[mi].entities.iter().filter(|e| d.poles.contains_key(&e.name)).cloned().collect();
+            if mpoles.is_empty() {
+                continue;
+            }
+            let spine: Vec<Tile> = st.poles.iter().map(|e| (e.x, e.y)).collect();
+            if mpoles.iter().any(|a| spine.iter().any(|b| dist((a.x, a.y), *b) <= reach.min(d.poles[&a.name].wire_distance))) {
+                continue;
+            }
+            let top = mpoles.iter().min_by_key(|e| e.y).unwrap().clone();
+            let mut cands: Vec<Tile> = Vec::new();
+            for x in (top.x - 3)..(top.x + 4) {
+                for r in r0..=r1 {
+                    cands.push((x, r));
+                }
+            }
+            cands.sort_by(|a, b| dist(*a, (top.x, top.y)).partial_cmp(&dist(*b, (top.x, top.y))).unwrap());
+            for cand in cands {
+                if occ.contains(&cand) {
+                    continue;
+                }
+                if dist(cand, (top.x, top.y)) <= reach && spine.iter().any(|b| dist(cand, *b) <= reach) {
+                    st.poles.push(make(d, &st.pole, cand.0, cand.1, N)?.role("power"));
+                    occ.insert(cand);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod demolish_tests {
+    use super::*;
+    use crate::geometry::templates::production;
+
+    fn smelter(product: &str, data: &GameData) -> Layout {
+        let spec = serde_json::json!({
+            "product": product, "furnaces": 4, "furnace": "electric-furnace", "fuel": "",
+            "modules": [], "beacons": false, "beacon_modules": [],
+            "belt": "transport-belt", "inserter": "inserter", "pole": "small-electric-pole",
+        });
+        production::layout("smelting", &spec, data).unwrap()
+    }
+
+    fn two_smelters() -> (BusManager, Layout, Layout) {
+        let data = crate::rules::gamedata::bundled();
+        let items = ["iron-ore".to_string(), "copper-ore".to_string()];
+        let supply: indexmap::IndexMap<String, f64> = items.iter().map(|i| (i.clone(), 15.0)).collect();
+        let mut bus = BusManager::create(0, 0, &items, "transport-belt", 6, 4, "small-electric-pole", &supply, data.clone(), true).unwrap();
+        let (iron, copper) = (smelter("iron-plate", &data), smelter("copper-plate", &data));
+        bus.add_module(&iron, Some("iron"), "smelting", None).unwrap();
+        bus.add_module(&copper, Some("copper"), "smelting", None).unwrap();
+        (bus, iron, copper)
+    }
+
+    fn rates(st: &BusState) -> Vec<(i64, String, f64, f64)> {
+        let mut out: Vec<_> = st.lanes.iter().map(|l| (l.index, l.item.clone(), (l.supply * 1e6).round() / 1e6, (l.demand * 1e6).round() / 1e6)).collect();
+        out.sort_by_key(|r| r.0);
+        out
+    }
+
+    #[test]
+    fn a_gap_can_cross_a_pipe_beside_another_lanes_tap() {
+        let data = crate::rules::gamedata::bundled();
+        let items = ["iron-plate".into(), "copper-plate".into()];
+        let mut bus = BusManager::create(0, 0, &items, "transport-belt", 6, 4,
+            "small-electric-pole", &Default::default(), data, true).unwrap();
+        bus.state.end_x = 24;
+        bus.state.taps.push(TapRec { lane: 0, x: 10, module: "furnace".into(),
+            port: "iron-plate".into(), rate: 1.0, share_output: false });
+        let before = bus.bus_entities(&bus.state, true).unwrap();
+        bus.state.lane_gaps.insert(1, vec![(10, 10)]);
+        let after = bus.bus_entities(&bus.state, true).unwrap();
+        let y = bus.state.geom().lane_row(1);
+        let diff = layout_diff(&Layout::with_entities(before), &Layout::with_entities(after));
+        assert_eq!(diff.add.iter().map(|entity| (entity.x, entity.y, entity.ug.as_deref())).collect::<Vec<_>>(),
+            [(9, y, Some("input")), (11, y, Some("output"))]);
+        assert_eq!(diff.remove.iter().map(Entity::tile).collect::<Vec<_>>(), [(9, y), (10, y), (11, y)]);
+        // lane_gaps roundtrips via JSON and stays omitted when empty.
+        let encoded = bus.to_value();
+        assert_eq!(encoded["lane_gaps"]["1"], json!([[10, 10]]));
+        let decoded = BusManager::from_value(&encoded, bus.data.clone()).unwrap();
+        assert_eq!(decoded.state.lane_gaps, bus.state.lane_gaps);
+        let empty = BusManager::create(0, 0, &items, "transport-belt", 6, 4,
+            "small-electric-pole", &Default::default(), bus.data.clone(), true).unwrap();
+        assert!(empty.to_value().get("lane_gaps").is_none());
+        // cross_candidates must avoid lane_gaps and their underground belt endpoints (a-1..=b+1).
+        let (mut crossed, _, _) = two_smelters();
+        let between = crossed.cross_candidates(&crossed.state);
+        assert!(between.contains(&18), "{between:?}");
+        crossed.state.lane_gaps.insert(0, vec![(18, 18)]);
+        let after_cross = crossed.cross_candidates(&crossed.state);
+        for c in 17..=19 {
+            assert!(!after_cross.contains(&c), "col {c} should be excluded by lane_gaps: {after_cross:?}");
+        }
+    }
+
+    #[test]
+    fn quota_module_taps_share_shared_lanes_without_starving_downstream() {
+        let data = crate::rules::gamedata::bundled();
+        let items = ["iron-plate".into()];
+        let supply = indexmap::IndexMap::from([("iron-plate".into(), 15.0)]);
+        let mut bus = BusManager::create(0, 0, &items, "transport-belt", 6, 4,
+            "small-electric-pole", &supply, data.clone(), true).unwrap();
+        let mut quota_mod = production::layout("smelting", &serde_json::json!({
+            "product": "steel-plate", "furnaces": 4, "furnace": "electric-furnace", "fuel": "",
+            "modules": [], "beacons": false, "beacon_modules": [], "bus_inputs": true
+        }), &data).unwrap();
+        quota_mod.info.insert("quota".into(), json!(10));
+        let res = bus.add_module(&quota_mod, Some("q1"), "smelting", None).unwrap();
+        assert!(!res.taps.is_empty());
+        assert!(res.taps.iter().all(|t| t.share_output));
+        let lay = bus.full_layout().unwrap();
+        assert!(lay.entities.iter().filter(|e| e.role == "bus-tap" && e.name == "splitter").all(|e| e.out_prio.is_none()));
+    }
+
+    #[test]
+    fn imported_lane_is_separate_from_a_lane_a_module_feeds() {
+        let (mut bus, _, _) = two_smelters();
+        let lanes = bus.state.lanes.len();
+        // iron-ore already comes in from outside: the import only adds supply.
+        let ore = bus.add_lane("iron-ore", 2.0).unwrap();
+        assert_eq!((bus.state.lanes.len(), ore.index, ore.supply), (lanes, 0, 17.0));
+        // iron-plate is made here, so the import gets a lane of its own at the head.
+        let produced = bus.state.lanes.iter().find(|l| l.item == "iron-plate").unwrap().clone();
+        let plate = bus.add_lane("iron-plate", 1.0).unwrap();
+        assert_eq!(bus.state.lanes.len(), lanes + 1);
+        assert!(plate.from_west && plate.index != produced.index && plate.supply == 1.0);
+        assert_eq!(bus.state.lanes.iter().find(|l| l.index == produced.index).unwrap().supply, produced.supply);
+    }
+
+    #[test]
+    fn processed_smelting_connects_iron_and_coal_to_both_banks() {
+        let data = crate::rules::gamedata::bundled();
+        let items = ["iron-plate".into(), "coal".into()];
+        let supply = indexmap::IndexMap::from([("iron-plate".into(), 6.0), ("coal".into(), 1.0)]);
+        let mut bus = BusManager::create(0, 0, &items, "transport-belt", 6, 4,
+            "small-electric-pole", &supply, data.clone(), true).unwrap();
+        let layout = production::layout("smelting", &serde_json::json!({
+            "product":"steel-plate","furnaces":8,"furnace":"stone-furnace","fuel":"coal",
+            "modules":[],"beacons":false,"beacon_modules":[],"bus_inputs":true
+        }), &data).unwrap();
+        let result = bus.add_module(&layout, Some("steel"), "smelting", None).unwrap();
+        assert!(result.module.external.is_empty());
+        assert_eq!(result.taps.len(), 4);
+        assert_eq!(bus.state.taps.iter().filter(|tap| tap.lane == 0).count(), 2);
+        assert_eq!(bus.state.taps.iter().filter(|tap| tap.lane == 1).count(), 2);
+        assert!(bus.validate(&bus.state).ok());
+    }
+
+    /// Demolishing a module and rebuilding it in the slot it left must give back exactly
+    /// the bus that was there before, for a module in the middle and for the last one.
+    #[test]
+    fn demolish_then_rebuild_in_place_restores_the_bus() {
+        for (victim, pick) in [("iron", 0usize), ("copper", 1)] {
+            let (mut bus, iron, copper) = two_smelters();
+            let layout = [&iron, &copper][pick];
+            let before = bus.full_layout().unwrap();
+            let lanes = rates(&bus.state);
+            let slot = bus.state.module(victim).unwrap().x;
+
+            let removed = bus.remove_module(victim).unwrap();
+            assert!(removed.diff.remove.iter().any(|e| e.name == "electric-furnace"));
+            assert!(bus.state.module(victim).is_none());
+            assert!(bus.state.taps.iter().all(|t| t.module != victim));
+            assert!(bus.state.feeds.iter().all(|f| f.module != victim));
+            assert!(bus.state.routes.iter().all(|r| r.module != victim));
+            assert!(bus.validate(&bus.state).ok());
+            assert_eq!(removed.dropped_lanes.len(), 1, "{victim}");
+            assert_eq!(removed.dropped_lanes[0].item, format!("{victim}-plate"));
+            if victim == "iron" {
+                assert_eq!(bus.free_slots(&bus.state, layout.size().0), vec![slot]);
+            } else {
+                assert!(bus.free_slots(&bus.state, layout.size().0).is_empty());
+            }
+
+            bus.add_module(layout, Some(victim), "smelting", Some(slot)).unwrap();
+            let after = bus.full_layout().unwrap();
+            let diff = layout_diff(&before, &after);
+            assert!(diff.add.is_empty() && diff.remove.is_empty(), "{victim}: {diff:?}");
+            assert_eq!(rates(&bus.state), lanes, "{victim}");
+        }
+    }
+
+    #[test]
+    fn demolish_unknown_module_lists_the_known_ones() {
+        let (mut bus, _, _) = two_smelters();
+        let err = bus.remove_module("nope").unwrap_err().to_string();
+        assert!(err.contains("iron") && err.contains("copper"), "{err}");
+    }
+
+    #[test]
+    fn detached_gas_sink_allows_subsequent_bus_modules_while_enforcing_internal_power() {
+        let (mut bus, iron, _) = two_smelters();
+        let plant = Entity::new("chemical-plant", 40, 120, 3, 3, N).role("gas-sink");
+        let pole = Entity::new("small-electric-pole", 43, 121, 1, 1, N).role("power");
+        let mut info = crate::core::Map::new();
+        info.insert("detached".into(), json!(true));
+        info.insert("parent_module".into(), json!("p10:s1-chemical"));
+        bus.state.detached.push(ModuleRec {
+            id: "p10:s1-chemical:gas-sink".into(),
+            name: "gas-sink:p10:s1-chemical".into(),
+            kind: "gas_sink".into(),
+            x: 40,
+            y: 120,
+            width: 4,
+            height: 3,
+            entities: vec![plant.clone(), pole.clone()],
+            ports: vec![],
+            external: vec![],
+            warnings: vec![],
+            info: info.clone(),
+        });
+
+        // 1) Remote healthy detached gas_sink (externally linked via power::link_anchors) must
+        //    keep bus validation green and allow adding subsequent Stage 10+ bus modules.
+        let rep = bus.validate(&bus.state);
+        assert!(rep.ok(), "healthy detached gas_sink should validate: {rep:?}");
+        assert_eq!(rep.power.components, 1);
+        let added = bus
+            .add_module(&iron, Some("p12:s1-extra-smelter"), "smelting", None)
+            .expect("adding a bus module with detached gas_sink present must succeed");
+        assert!(added.report.ok());
+        assert_eq!(added.report.power.components, 1);
+
+        // 2) An unpowered consumer inside detached gas_sink must still fail validation.
+        bus.state.detached[0].entities = vec![plant.clone()];
+        let rep_unpowered = bus.validate(&bus.state);
+        assert!(!rep_unpowered.ok(), "unpowered detached gas_sink must fail");
+        assert!(
+            !rep_unpowered.power.unpowered.is_empty(),
+            "unpowered tile inside detached gas_sink must be reported: {rep_unpowered:?}"
+        );
+
+        // 3) Internally disconnected poles inside detached gas_sink must still fail validation.
+        let far_pole = Entity::new("small-electric-pole", 60, 121, 1, 1, N).role("power");
+        bus.state.detached[0].entities = vec![plant.clone(), pole.clone(), far_pole];
+        let rep_split = bus.validate(&bus.state);
+        assert!(!rep_split.ok(), "split detached gas_sink pole network must fail");
+        assert!(
+            rep_split.issues.iter().any(|i| i.kind == "gas_sink_power"),
+            "expected gas_sink_power issue: {rep_split:?}"
+        );
+
+        // 4) Non-gas_sink detached modules remain strictly checked against the main bus grid.
+        bus.state.detached[0].kind = "other".into();
+        bus.state.detached[0].entities = vec![plant, pole];
+        let rep_other = bus.validate(&bus.state);
+        assert!(!rep_other.ok(), "non-gas_sink isolated detached module must still fail");
+        assert_eq!(rep_other.power.components, 2);
+    }
+
+    #[test]
+    fn trimmed_exhausted_feed_opens_new_lane_instead_of_backfilling_dead_belt() {
+        let (mut bus, iron, _) = two_smelters();
+        assert!(bus.state.trim_shared);
+        let old_lane_idx = bus.state.lane_of("iron-plate").unwrap();
+        let old_lane_num = bus.state.lanes[old_lane_idx].index;
+        // Mark the early trimmed iron-plate lane completely exhausted (spare == 0) far west.
+        bus.state.lanes[old_lane_idx].demand = bus.state.lanes[old_lane_idx].supply;
+        let old_end = bus.state.key_end(&bus.state.lanes[old_lane_idx]);
+        let far_x = old_end + 48;
+
+        let added = bus
+            .add_module(&iron, Some("iron-far"), "smelting", Some(far_x))
+            .expect("adding east producer should open a fresh lane instead of backfilling");
+        assert!(added.report.ok());
+        assert_eq!(added.new_lanes.len(), 1, "exhausted trimmed lane must not be backfilled");
+        let new_lane = &added.new_lanes[0];
+        assert_eq!(new_lane.item, "iron-plate");
+        assert_ne!(new_lane.index, old_lane_num);
+        assert!(
+            new_lane.fc >= far_x - SEARCH_SPAN,
+            "new lane fc={} should start near far_x={far_x}",
+            new_lane.fc
+        );
+        let old_after = bus.state.lanes.iter().find(|l| l.index == old_lane_num).unwrap();
+        assert_eq!(
+            bus.state.key_end(old_after),
+            old_end,
+            "old exhausted trimmed lane must not be extended east"
+        );
+    }
+
+    #[test]
+    fn avoid_lanes_skips_blocked_trimmed_lanes_for_both_feed_and_tap() {
+        let (mut bus, iron, _) = two_smelters();
+        let data = bus.data.clone();
+        // 1) Feed path: non-exhausted trimmed lane with spare > 0 in avoid_lanes must be skipped
+        //    and a fresh lane opened instead.
+        let l1_idx = bus.state.lane_of("iron-plate").unwrap();
+        let l1_num = bus.state.lanes[l1_idx].index;
+        bus.state.lanes[l1_idx].supply = 6.0;
+        bus.state.lanes[l1_idx].demand = 2.0; // spare = 4.0 > 0
+        let l1_end = bus.state.key_end(&bus.state.lanes[l1_idx]);
+        let feed_x = l1_end + 44;
+
+        let feed_res = bus
+            .add_module_avoiding(&iron, Some("iron-2"), "smelting", Some(feed_x), &HashSet::from([l1_num]))
+            .expect("avoid_lanes on feed should skip blocked trimmed lane and open a new one");
+        assert_eq!(feed_res.new_lanes.len(), 1);
+        let l2_num = feed_res.new_lanes[0].index;
+        assert_ne!(l2_num, l1_num);
+        assert_eq!(
+            bus.state.key_end(bus.state.lanes.iter().find(|l| l.index == l1_num).unwrap()),
+            l1_end
+        );
+
+        // 2) Tap path: l1 has HIGHER spare (10.0) than l2 (2.0), so normally l1 would win;
+        //    with l1 in avoid_lanes, connect_tap_any must choose unobstructed l2 instead.
+        let l1_pos = bus.state.lane_idx(l1_num).unwrap();
+        let l2_pos = bus.state.lane_idx(l2_num).unwrap();
+        bus.state.lanes[l1_pos].supply = 12.0;
+        bus.state.lanes[l1_pos].demand = 2.0; // spare = 10.0
+        bus.state.lanes[l2_pos].supply = 4.0;
+        bus.state.lanes[l2_pos].demand = 2.0; // spare = 2.0
+
+        let steel = production::layout(
+            "smelting",
+            &serde_json::json!({
+                "product": "steel-plate",
+                "furnaces": 4,
+                "furnace": "electric-furnace",
+                "fuel": "",
+                "modules": [],
+                "beacons": false,
+                "beacon_modules": [],
+                "bus_inputs": true,
+                "belt": "transport-belt",
+                "inserter": "inserter",
+                "pole": "small-electric-pole"
+            }),
+            &data,
+        )
+        .unwrap();
+        let tap_x = bus.next_slot_x(&bus.state, steel.size().0) + 12;
+        let tap_res = bus
+            .add_module_avoiding(&steel, Some("steel-1"), "smelting", Some(tap_x), &HashSet::from([l1_num]))
+            .expect("avoid_lanes on tap should route to unobstructed l2");
+        assert!(tap_res.report.ok());
+        assert!(
+            tap_res.taps.iter().all(|t| t.lane == l2_num),
+            "expected all taps on unobstructed lane {l2_num}, got {:?}",
+            tap_res.taps
+        );
+        assert_eq!(
+            bus.state.key_end(bus.state.lanes.iter().find(|l| l.index == l1_num).unwrap()),
+            l1_end,
+            "blocked lane l1 must remain unextended"
+        );
+
+        // 3) Fallback safety: when ALL lanes of an item are in avoid_lanes, connect_tap_any
+        //    must still fall back rather than panicking.
+        let tap_x2 = bus.next_slot_x(&bus.state, steel.size().0);
+        let fallback = bus.add_module_avoiding(
+            &steel,
+            Some("steel-fallback"),
+            "smelting",
+            Some(tap_x2),
+            &HashSet::from([l1_num, l2_num]),
+        );
+        assert!(fallback.is_ok(), "sole/all-avoided tap must still fall back cleanly");
+    }
+
+    #[test]
+    fn v83_landing_pad_lossless_upgrade_and_stage12_to_15_labs_on_bus() {
+        use crate::geometry::templates::landing::{build_landing, LandingSpec};
+        use indexmap::IndexMap;
+
+        let data = crate::rules::gamedata::bundled_space_age();
+        let nauvis_packs = vec![
+            "automation-science-pack".to_string(),
+            "logistic-science-pack".to_string(),
+            "military-science-pack".to_string(),
+            "chemical-science-pack".to_string(),
+            "production-science-pack".to_string(),
+            "utility-science-pack".to_string(),
+        ];
+        let supply: IndexMap<String, f64> =
+            nauvis_packs.iter().map(|p| (p.clone(), 2.0)).collect();
+        // Match real v83-nauvis-world-1826.json.gz bus-nauvis-orbit geometry:
+        // x0=-61, B=-244, corridor=6 (slot_y=-238), trim_shared=true, meter_out=true.
+        let mut bus = BusManager::create(
+            -61,
+            -244,
+            &nauvis_packs,
+            "transport-belt",
+            6,
+            4,
+            "small-electric-pole",
+            &supply,
+            data.clone(),
+            true,
+        )
+        .unwrap();
+        bus.state.meter_out = true;
+
+        // Place v83-style single-export landing pad (only space-science-pack on west side).
+        let landing_lay = build_landing(&LandingSpec::new("space-science-pack", 0.25), &data).unwrap();
+        let added_pad = bus
+            .add_module(&landing_lay, Some("p10:s63-landing"), "landing", Some(0))
+            .expect("initial landing pad must place cleanly");
+        assert!(added_pad.report.ok());
+        let pad_ent = bus
+            .state
+            .module("p10:s63-landing")
+            .unwrap()
+            .entities
+            .iter()
+            .find(|e| e.name == "cargo-landing-pad")
+            .unwrap();
+        assert!(
+            pad_ent.y >= bus.state.geom().slot_y() + 2,
+            "bus landing pad must keep >=2 clear north rows: pad_y={}, slot_y={}",
+            pad_ent.y,
+            bus.state.geom().slot_y()
+        );
+
+        // Sequentially upgrade p10:s63-landing in place for ALL 5 Stage 12-15 imports.
+        let imports = [
+            "metallurgic-science-pack",
+            "electromagnetic-science-pack",
+            "holmium-plate",
+            "agricultural-science-pack",
+            "cryogenic-science-pack",
+        ];
+        for item in imports {
+            let up = bus
+                .add_landing_export(
+                    "p10:s63-landing",
+                    item,
+                    0.5,
+                    "fast-inserter",
+                    "small-electric-pole",
+                )
+                .unwrap_or_else(|e| panic!("add_landing_export({item}) failed: {e}"));
+            assert!(up.report.ok(), "{item}: {:?}", up.report);
+            assert_eq!(up.report.power.components, 1, "{item} must stay on single power grid");
+            assert!(up.diff.remove.is_empty(), "{item} upgrade must be 100% lossless");
+            assert!(!up.diff.add.is_empty(), "{item} upgrade must add unloader entities");
+            assert_eq!(up.new_lanes.len(), 1, "{item} must open 1 bus lane");
+            assert_eq!(up.new_lanes[0].item, item);
+        }
+        // Idempotent repeat call must produce empty diff and 0 new lanes.
+        let repeat = bus
+            .add_landing_export(
+                "p10:s63-landing",
+                "metallurgic-science-pack",
+                0.5,
+                "fast-inserter",
+                "small-electric-pole",
+            )
+            .unwrap();
+        assert!(repeat.diff.add.is_empty() && repeat.diff.remove.is_empty() && repeat.new_lanes.is_empty());
+        // Spoilage purge arm + steel-chest must be attached once agricultural-science-pack is added.
+        let pad_mod = bus.state.module("p10:s63-landing").unwrap();
+        assert!(pad_mod.entities.iter().any(|e| e.filter.as_deref() == Some("spoilage")));
+        assert!(pad_mod.entities.iter().any(|e| e.name == "steel-chest" && e.role == "spoilage"));
+
+        // Place Stage 12 (5-pack), Stage 14 (10-pack), and Stage 15 (11-pack) 8-lab arrays onto
+        // this exact upgraded bus and verify every pack taps cleanly with 0 external ports.
+        let lab_stages: [(&str, &[&str]); 3] = [
+            (
+                "p12:labs-5",
+                &[
+                    "automation-science-pack",
+                    "logistic-science-pack",
+                    "chemical-science-pack",
+                    "space-science-pack",
+                    "metallurgic-science-pack",
+                ],
+            ),
+            (
+                "p14:labs-10",
+                &[
+                    "automation-science-pack",
+                    "logistic-science-pack",
+                    "military-science-pack",
+                    "chemical-science-pack",
+                    "production-science-pack",
+                    "utility-science-pack",
+                    "space-science-pack",
+                    "metallurgic-science-pack",
+                    "electromagnetic-science-pack",
+                    "agricultural-science-pack",
+                ],
+            ),
+            (
+                "p15:labs-11",
+                &[
+                    "automation-science-pack",
+                    "logistic-science-pack",
+                    "military-science-pack",
+                    "chemical-science-pack",
+                    "production-science-pack",
+                    "utility-science-pack",
+                    "space-science-pack",
+                    "metallurgic-science-pack",
+                    "electromagnetic-science-pack",
+                    "agricultural-science-pack",
+                    "cryogenic-science-pack",
+                ],
+            ),
+        ];
+        for (mid, packs) in lab_stages {
+            let rates: serde_json::Map<String, serde_json::Value> =
+                packs.iter().map(|p| ((*p).to_string(), json!(0.2))).collect();
+            let lab_lay = production::layout(
+                "lab_chain",
+                &json!({
+                    "labs": 8,
+                    "packs": packs,
+                    "rates": rates,
+                    "belt": "transport-belt",
+                    "inserter": "fast-inserter",
+                    "chain_inserter": "fast-inserter",
+                    "pole": "small-electric-pole",
+                }),
+                &data,
+            )
+            .unwrap();
+            let placed = bus
+                .add_module(&lab_lay, Some(mid), "lab_chain", None)
+                .unwrap_or_else(|e| panic!("placing {mid} failed: {e}"));
+            assert!(placed.report.ok(), "{mid}: {:?}", placed.report);
+            assert_eq!(placed.report.power.components, 1);
+            assert!(
+                placed.module.external.is_empty(),
+                "{mid} had unconnected external ports: {:?}",
+                placed.module.external
+            );
+            assert_eq!(placed.taps.len(), packs.len(), "{mid} tap count");
+        }
+
+        // Optional verification against a literal formal-run ledger BusState JSON when provided via env.
+        if let Ok(path) = std::env::var("FAI_V83_BUS_JSON") {
+            let raw = std::fs::read_to_string(&path).expect("read FAI_V83_BUS_JSON");
+            let state: BusState = serde_json::from_str(&raw).expect("parse v83 BusState");
+            let mut live_bus = BusManager::new(state, data.clone());
+            for item in imports {
+                let up = live_bus
+                    .add_landing_export("p10:s63-landing", item, 0.5, "fast-inserter", "small-electric-pole")
+                    .unwrap_or_else(|e| panic!("live v83 add_landing_export({item}) failed: {e}"));
+                assert!(up.report.ok(), "live v83 {item}: {:?}", up.report);
+                assert_eq!(up.report.power.components, 1);
+                assert!(up.diff.remove.is_empty());
+            }
+            for extra_pack in [
+                "automation-science-pack",
+                "logistic-science-pack",
+                "chemical-science-pack",
+                "military-science-pack",
+                "production-science-pack",
+                "utility-science-pack",
+            ] {
+                if live_bus.state.lane_of(extra_pack).is_none() {
+                    live_bus.add_lane(extra_pack, 1.0).unwrap();
+                }
+            }
+            for (mid, packs) in lab_stages {
+                let rates: serde_json::Map<String, serde_json::Value> =
+                    packs.iter().map(|p| ((*p).to_string(), json!(0.2))).collect();
+                let lab_lay = production::layout(
+                    "lab_chain",
+                    &json!({
+                        "labs": 8,
+                        "packs": packs,
+                        "rates": rates,
+                        "belt": live_bus.state.belt_now(),
+                        "inserter": "fast-inserter",
+                        "chain_inserter": "fast-inserter",
+                        "pole": live_bus.state.pole.clone(),
+                    }),
+                    &data,
+                )
+                .unwrap();
+                let placed = live_bus
+                    .add_module(&lab_lay, Some(&format!("live-{mid}")), "lab_chain", None)
+                    .unwrap_or_else(|e| panic!("live v83 placing {mid} failed: {e}"));
+                assert!(placed.report.ok(), "live v83 {mid}: {:?}", placed.report);
+                assert_eq!(placed.report.power.components, 1);
+                assert!(placed.module.external.is_empty(), "live v83 {mid} external: {:?}", placed.module.external);
+            }
+        }
+    }
+
+    #[test]
+    fn post_p12_landing_pad_lossless_six_item_upgrade_and_labs_on_63_lane_bus() {
+        use crate::geometry::templates::landing::{build_landing, LandingSpec};
+        use indexmap::IndexMap;
+
+        let data = crate::rules::gamedata::bundled_space_age();
+        let all_six_imports = [
+            "metallurgic-science-pack",
+            "electromagnetic-science-pack",
+            "holmium-plate",
+            "agricultural-science-pack",
+            "cryogenic-science-pack",
+            "carbon-fiber",
+        ];
+
+        // 1) Synthetic 63-lane post-p12 buses across all 4 lane-group alignments (mod 4 = 0..3):
+        //    Verify all 6 Stage 12-15 imports (4 alien packs + holmium-plate + carbon-fiber)
+        //    upgrade p10:s63-landing in place with ZERO removals even when every exported lane
+        //    is immediately extended east to downstream labs/factories before the next export.
+        for extra_pad_lanes in 0..4usize {
+            let mut init_items: Vec<String> = vec![
+                "automation-science-pack".into(),
+                "logistic-science-pack".into(),
+                "military-science-pack".into(),
+                "chemical-science-pack".into(),
+                "production-science-pack".into(),
+                "utility-science-pack".into(),
+            ];
+            while init_items.len() < 44 {
+                init_items.push(format!("p12-filler-{}", init_items.len()));
+            }
+            let supply: IndexMap<String, f64> = init_items.iter().map(|p| (p.clone(), 1.0)).collect();
+            let mut bus = BusManager::create(
+                -61,
+                -244,
+                &init_items,
+                "transport-belt",
+                6,
+                4,
+                "small-electric-pole",
+                &supply,
+                data.clone(),
+                true,
+            )
+            .unwrap();
+            bus.state.meter_out = true;
+            let landing_lay = build_landing(&LandingSpec::new("space-science-pack", 0.25), &data).unwrap();
+            let added_pad = bus
+                .add_module(&landing_lay, Some("p10:s63-landing"), "landing", Some(0))
+                .expect("initial landing pad must place cleanly");
+            assert!(added_pad.report.ok(), "{:?}", added_pad.report);
+            // Place p12-equivalent 4-pack 8-lab array east of the landing pad before upgrading.
+            let p12_packs = [
+                "automation-science-pack",
+                "logistic-science-pack",
+                "chemical-science-pack",
+                "space-science-pack",
+            ];
+            let p12_rates: serde_json::Map<String, serde_json::Value> =
+                p12_packs.iter().map(|p| ((*p).to_string(), json!(0.1333))).collect();
+            let p12_labs = production::layout(
+                "lab_chain",
+                &json!({
+                    "labs": 8,
+                    "packs": p12_packs,
+                    "rates": p12_rates,
+                    "belt": "transport-belt",
+                    "inserter": "fast-inserter",
+                    "chain_inserter": "fast-inserter",
+                    "pole": "small-electric-pole",
+                }),
+                &data,
+            )
+            .unwrap();
+            let placed_p12 = bus
+                .add_module(&p12_labs, Some("p12:s29-labs"), "lab_chain", None)
+                .expect("p12:s29-labs must place cleanly");
+            assert!(placed_p12.report.ok(), "{:?}", placed_p12.report);
+            // Add downstream east-only lanes (like p12's lanes 45..62, spaced across modules) to hit all 4 mod-4 alignments.
+            let pad_east = bus.state.end_x.max(40);
+            for k in 0..(18 + extra_pad_lanes) {
+                let idx = bus.state.next_lane_index();
+                let col = pad_east + 4 + (k as i64) * 4;
+                bus.state.lanes.push(Lane {
+                    index: idx,
+                    item: format!("east-only-p12-{k}"),
+                    fc: col,
+                    from_west: false,
+                    supply: 0.2,
+                    demand: 0.0,
+                    key: None,
+                    to_end: false,
+                    quota: false,
+                });
+                bus.state.feeds.push(FeedRec {
+                    lane: idx,
+                    c: col,
+                    module: "p12:s29-labs".into(),
+                    port: format!("east-feed-{k}"),
+                    rate: 0.2,
+                });
+            }
+            let lanes0 = bus.state.lanes.len();
+            for item in all_six_imports {
+                let up = bus
+                    .add_landing_export(
+                        "p10:s63-landing",
+                        item,
+                        0.5,
+                        "fast-inserter",
+                        "small-electric-pole",
+                    )
+                    .unwrap_or_else(|e| panic!("align={extra_pad_lanes} add_landing_export({item}) failed: {e}"));
+                assert!(
+                    up.diff.remove.is_empty(),
+                    "align={extra_pad_lanes} {item}: expected 0 removals, got {:?}",
+                    up.diff.remove
+                );
+                assert!(up.report.ok(), "align={extra_pad_lanes} {item}: validate failed: {:?}", up.report);
+                assert!(up.report.collisions.is_empty(), "align={extra_pad_lanes} {item}: collisions: {:?}", up.report.collisions);
+                assert_eq!(up.report.power.components, 1, "align={extra_pad_lanes} {item}: power components != 1");
+                assert_eq!(up.new_lanes.len(), 1, "align={extra_pad_lanes} {item}: expected 1 new lane");
+                assert_eq!(up.new_lanes[0].item, item);
+                // Extend each exported lane east immediately (interleaved Stage 12->13->14->15 consumer).
+                let li = bus.state.lane_of(item).unwrap();
+                bus.state.lanes[li].to_end = true;
+                bus.state.lanes[li].demand = 0.25;
+            }
+            assert_eq!(bus.state.lanes.len(), lanes0 + 6);
+        }
+
+        // 2) Literal post-p12 formal-run ledger verification when FAI_POST_P12_BUS_JSON is provided.
+        if let Ok(path) = std::env::var("FAI_POST_P12_BUS_JSON") {
+            let raw = std::fs::read_to_string(&path).expect("read FAI_POST_P12_BUS_JSON");
+            let state: BusState = serde_json::from_str(&raw).expect("parse post-p12 BusState");
+            let lanes_before = state.lanes.len();
+            assert!(lanes_before >= 63, "expected post-p12 bus with >=63 lanes, got {lanes_before}");
+            assert!(state.module("p10:s63-landing").is_some(), "missing p10:s63-landing");
+            assert!(state.module("p12:s29-labs").is_some(), "missing p12:s29-labs");
+
+            // 2a) Interleaved Stage 12->13->14->15 starting directly from post-p12 (63 lanes):
+            //     every exported lane is extended east before the next import is added.
+            let mut interleaved = BusManager::new(state.clone(), data.clone());
+            for item in all_six_imports {
+                let up = interleaved
+                    .add_landing_export(
+                        "p10:s63-landing",
+                        item,
+                        0.5,
+                        "fast-inserter",
+                        "small-electric-pole",
+                    )
+                    .unwrap_or_else(|e| panic!("interleaved live post-p12 add_landing_export({item}) failed: {e}"));
+                assert!(
+                    up.diff.remove.is_empty(),
+                    "interleaved live post-p12 {item}: expected 0 removals, got {:?}",
+                    up.diff.remove
+                );
+                assert!(up.report.ok(), "interleaved live post-p12 {item}: {:?}", up.report);
+                assert!(up.report.collisions.is_empty());
+                assert_eq!(up.report.power.components, 1);
+                if let Some(li) = interleaved.state.lane_of(item) {
+                    interleaved.state.lanes[li].to_end = true;
+                    interleaved.state.lanes[li].demand = 0.25;
+                }
+            }
+
+            // 2b) Stage 14/15 full alignment: military/production/utility lanes added first (66 lanes)
+            //     followed by all 6 landing exports + Stage 12 (5-pack) and Stage 15 (11-pack) 8-lab chains.
+            let mut live_bus = BusManager::new(state, data.clone());
+            for extra_pack in [
+                "military-science-pack",
+                "production-science-pack",
+                "utility-science-pack",
+            ] {
+                if live_bus.state.lane_of(extra_pack).is_none() {
+                    live_bus.add_lane(extra_pack, 0.5).unwrap();
+                }
+            }
+            for item in all_six_imports {
+                let up = live_bus
+                    .add_landing_export(
+                        "p10:s63-landing",
+                        item,
+                        0.5,
+                        "fast-inserter",
+                        "small-electric-pole",
+                    )
+                    .unwrap_or_else(|e| panic!("live post-p12 add_landing_export({item}) failed: {e}"));
+                assert!(
+                    up.diff.remove.is_empty(),
+                    "live post-p12 {item}: non-empty diff.remove ({:?})",
+                    up.diff.remove
+                );
+                assert!(up.report.ok(), "live post-p12 {item}: report failed: {:?}", up.report);
+                assert!(up.report.collisions.is_empty(), "live post-p12 {item}: collisions: {:?}", up.report.collisions);
+                assert_eq!(up.report.power.components, 1, "live post-p12 {item}: power.components != 1");
+                assert_eq!(up.new_lanes.len(), 1, "live post-p12 {item}: new_lanes != 1");
+                assert_eq!(up.new_lanes[0].item, item);
+            }
+            // Idempotent re-run on carbon-fiber must emit 0 adds and 0 removes.
+            let idem = live_bus
+                .add_landing_export(
+                    "p10:s63-landing",
+                    "carbon-fiber",
+                    0.5,
+                    "fast-inserter",
+                    "small-electric-pole",
+                )
+                .unwrap();
+            assert!(idem.diff.add.is_empty() && idem.diff.remove.is_empty() && idem.new_lanes.is_empty());
+            assert!(idem.report.ok() && idem.report.power.components == 1);
+
+            // Verify Stage 12 (5-pack) and Stage 15 (11-pack) 8-lab chains place cleanly east of p12:s29-labs.
+            for extra_pack in [
+                "military-science-pack",
+                "production-science-pack",
+                "utility-science-pack",
+            ] {
+                if live_bus.state.lane_of(extra_pack).is_none() {
+                    live_bus.add_lane(extra_pack, 0.5).unwrap();
+                }
+            }
+            for (mid, packs) in [
+                (
+                    "post-p12-s12-labs-5",
+                    vec![
+                        "automation-science-pack",
+                        "logistic-science-pack",
+                        "chemical-science-pack",
+                        "space-science-pack",
+                        "metallurgic-science-pack",
+                    ],
+                ),
+                (
+                    "post-p12-s15-labs-11",
+                    vec![
+                        "automation-science-pack",
+                        "logistic-science-pack",
+                        "military-science-pack",
+                        "chemical-science-pack",
+                        "production-science-pack",
+                        "utility-science-pack",
+                        "space-science-pack",
+                        "metallurgic-science-pack",
+                        "electromagnetic-science-pack",
+                        "agricultural-science-pack",
+                        "cryogenic-science-pack",
+                    ],
+                ),
+            ] {
+                let rates: serde_json::Map<String, serde_json::Value> =
+                    packs.iter().map(|p| ((*p).to_string(), json!(0.1333))).collect();
+                let lab_lay = production::layout(
+                    "lab_chain",
+                    &json!({
+                        "labs": 8,
+                        "packs": packs,
+                        "rates": rates,
+                        "belt": live_bus.state.belt_now(),
+                        "inserter": "fast-inserter",
+                        "chain_inserter": "fast-inserter",
+                        "pole": live_bus.state.pole.clone(),
+                    }),
+                    &data,
+                )
+                .unwrap();
+                let placed = live_bus
+                    .add_module(&lab_lay, Some(mid), "lab_chain", None)
+                    .unwrap_or_else(|e| panic!("live post-p12 placing {mid} failed: {e}"));
+                assert!(placed.report.ok(), "live post-p12 {mid}: {:?}", placed.report);
+                assert!(placed.report.collisions.is_empty(), "live post-p12 {mid} collisions");
+                assert_eq!(placed.report.power.components, 1, "live post-p12 {mid} power");
+                assert!(placed.module.external.is_empty(), "live post-p12 {mid} external: {:?}", placed.module.external);
+            }
+        }
+    }
+}

@@ -1,0 +1,30 @@
+{
+  "surface": "fulgora",
+  "island_grid": {
+    "x0": 0,
+    "y0": 0,
+    "rows": [
+      "DDDDDOOOOOOOOOODDDDD",
+      "DDDOO..........OODDD",
+      "DDOO............OODD",
+      "DDOO............OODD",
+      "DDOO............OODD",
+      "DDOO............OODD",
+      "DDOO............OODD",
+      "DDDOO..........OODDD",
+      "DDDDDOOOOOOOOOODDDDD"
+    ],
+    "dry_box": [5, 2, 15, 7],
+    "oil_tile": [5, 0],
+    "deep_oil_tile": [0, 0]
+  },
+  "recycler_spec": {
+    "recyclers": 4,
+    "input_item": "scrap",
+    "outputs": ["holmium-ore", "stone", "ice", "solid-fuel"],
+    "void_recyclers": 2,
+    "belt": "fast-transport-belt",
+    "inserter": "fast-inserter",
+    "pole": "medium-electric-pole"
+  }
+}

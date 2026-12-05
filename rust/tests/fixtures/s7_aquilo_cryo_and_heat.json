@@ -1,0 +1,16 @@
+{
+  "surface": "aquilo",
+  "science_target": "cryogenic-science-pack",
+  "science_rate": 0.05,
+  "local_fuel_recipe": "solid-fuel-from-ammonia",
+  "cryo_recipes": [
+    "fluoroketone-cooling",
+    "cryogenic-science-pack"
+  ],
+  "terrain_samples": {
+    "ammoniacal_tile": [2, 2],
+    "meltable_ice_tile": [4, 2]
+  },
+  "heating_tower_mw": 40.0,
+  "fusion_mw": 100.0
+}

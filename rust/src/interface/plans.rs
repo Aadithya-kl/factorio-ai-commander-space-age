@@ -1,0 +1,300 @@
+use super::registry::{self, Parsed};
+use crate::core::{BuildMode, Error, Json, Result};
+use crate::execution::{district, plan_run, planning, Runtime};
+use crate::world::WorldTransaction;
+use indexmap::IndexMap;
+use serde_json::json;
+
+const FACTORY: &[&str] = &["production", "research", "nuclear", "smelting", "module", "power", "mall", "bot_cell",
+    "quality_upcycle", "high_beacon", "molten_foundry"];
+const EXECUTE: &[&str] = &[
+    "run",
+    "ghost_status",
+    "activate_trains",
+    "flush_hooks",
+    "set_research",
+    "resume_jobs",
+    "demolish_module",
+    "abandon_plan",
+];
+
+pub(super) fn restrict_schema(tool: &mut Json) {
+    if tool["name"] == "plan_factory" {
+        tool["inputSchema"]["properties"]["goal_type"]["enum"] = json!(FACTORY);
+    } else {
+        let options = &mut tool["inputSchema"]["properties"]["options"];
+        if let Some(actions) = options.pointer_mut("/anyOf/0/properties/action") {
+            actions["enum"] = json!(EXECUTE);
+        }
+    }
+}
+
+fn alias<'a>(a: &'a Json, b: &'a Json, name: &str) -> Result<Option<&'a str>> {
+    let a = a.as_str();
+    let b = b.as_str();
+    if a.is_some() && b.is_some() && a != b {
+        return Err(Error::Command(format!("不能同时使用不同的 {name}")));
+    }
+    Ok(a.or(b))
+}
+
+pub(super) fn factory(rt: &Runtime, args: &Parsed) -> Result<Json> {
+    let goal = args.get("goal_type").as_str().unwrap();
+    if !FACTORY.contains(&goal) {
+        return Err(Error::Command(format!("暂不支持建厂分支 {goal}")));
+    }
+    let spec = Json::Object(args.payload.clone());
+    if goal == "mall" && spec["tier"] == "bus_seed" {
+        return crate::execution::bootstrap::seed_workshop(&rt.logistics, &spec);
+    }
+    if matches!(goal, "bot_cell" | "quality_upcycle" | "high_beacon" | "molten_foundry")
+        || (goal == "mall" && spec["tier"] != "bus")
+    {
+        return crate::execution::bots::plan(&rt.logistics, goal, &spec, !rt.agent_mode);
+    }
+    let mut preview = planning::plan(&rt.logistics, goal, &spec)?;
+    if !matches!(goal, "power" | "smelting" | "module") { return Ok(preview); }
+    let ctx = &rt.logistics;
+    let id = preview["id"].as_str().expect("persisted construction plan").to_owned();
+    let mode = spec["build_mode"].as_str().and_then(BuildMode::parse);
+    let run = plan_run::run(ctx,&id,plan_run::Options {mode,max_steps:64,wait:!rt.agent_mode,timeout:600.0})?;
+    let record = plan_run::record(ctx,&id)?;
+    for step in &record.plan.steps {
+        if let Some(previous) = step.params.get("_upstream_missing") {
+            preview["upstream_missing"]=previous.clone();
+        }
+        if let Some(ports)=step.params.get("_ports").and_then(Json::as_array) {
+            if let Some(fuel)=ports.iter().find(|p|p["port"]=="fuel") {
+                preview["fuel_port"]=fuel.clone();
+            }
+        }
+    }
+    preview["plan"]=json!(id);
+    for key in ["ok","in_progress","left","results","power_link"] {
+        if let Some(value)=run.get(key) { preview[key]=value.clone(); }
+    }
+    preview["built"]=json!(run["left"].as_array().is_some_and(Vec::is_empty) && run["ok"] != false
+        && run["in_progress"].is_null());
+    Ok(preview)
+}
+
+pub(super) fn defense(rt: &Runtime, args: &Parsed) -> Result<Json> {
+    let action = args.get("action").as_str().unwrap();
+    crate::execution::defense::run(&rt.logistics, action, &Json::Object(args.payload.clone()), !rt.agent_mode)
+}
+
+pub(super) fn evolve(rt: &Runtime, args: &Parsed) -> Result<Json> {
+    let action = args.get("action").as_str().unwrap();
+    if !crate::execution::evolution::ACTIONS.contains(&action) {
+        return Err(Error::Command(format!("暂不支持演进动作 {action}")));
+    }
+    crate::execution::evolution::run(&rt.logistics, action, &Json::Object(args.payload.clone()), !rt.agent_mode)
+}
+
+pub(super) fn bootstrap(rt: &Runtime, args: &Parsed) -> Result<Json> {
+    let stage = args.get("stage").as_str().unwrap();
+    crate::execution::bootstrap::run_stage(&rt.logistics, stage, &Json::Object(args.payload.clone()))
+}
+
+pub(super) fn execute(rt: &Runtime, args: &Parsed) -> Result<Json> {
+    let ctx = &rt.logistics;
+    ctx.perception.ensure_live()?;
+    let action = args.p("action").as_str().unwrap_or("run");
+    let id = alias(args.get("plan_id"), args.p("plan_id"), "plan_id")?;
+    if id.is_some() && !matches!(action, "run" | "ghost_status" | "abandon_plan") {
+        return Err(Error::Command(format!("{action} 不接受 plan_id")));
+    }
+    match action {
+        "run" => {
+            let id = id.ok_or_else(|| Error::Command("需要 plan_id".into()))?;
+            plan_run::run(
+                ctx,
+                id,
+                plan_run::Options {
+                    mode: args.p("build_mode").as_str().and_then(BuildMode::parse),
+                    max_steps: args.p("max_steps").as_u64().unwrap() as usize,
+                    wait: args.p("wait_character") == true && !rt.agent_mode,
+                    timeout: args.p("step_timeout_s").as_f64().unwrap(),
+                },
+            )
+        }
+        "abandon_plan" => {
+            let id = id.ok_or_else(|| Error::Command("需要 plan_id".into()))?;
+            plan_run::abandon(ctx, id)
+        }
+        "ghost_status" => {
+            let mut data = json!({"surface":ctx.surface()});
+            if let Some(id) = id {
+                plan_run::record(ctx, id)?;
+                data["label_prefix"] = json!(id);
+            }
+            ctx.bridge().call("ghost_status", data)
+        }
+        "demolish_module" => match args.p("module_id").as_str() {
+            None => crate::execution::demolish::list(ctx, args.p("district_id").as_str()),
+            Some(module) => crate::execution::demolish::module(
+                ctx,
+                args.p("district_id").as_str(),
+                module,
+                args.p("build_mode").as_str(),
+                args.p("dry_run") == true,
+            ),
+        },
+        "activate_trains" => plan_run::activate(ctx, args.p("build_mode").as_str()),
+        "flush_hooks" => crate::execution::hooks::flush(ctx,args.p("on_event").as_str()),
+        "set_research" => {
+            let tech = alias(args.p("tech_name"), args.p("tech"), "tech_name")?
+                .ok_or_else(|| Error::Command("需要 tech_name".into()))?;
+            let _lease = district::store(ctx)?.lock_game_mutation(Some(&ctx.surface()))?;
+            let state = ctx.bridge().call("set_research", json!({"tech":tech,"mode":args.p("mode")}))?;
+            if !plan_run::research_queued(&state, tech) && !plan_run::already_researched(&state, tech) {
+                return Err(Error::Command(format!("游戏未将 {tech} 加入研究队列，请核对前置和研究触发条件")));
+            }
+            Ok(state)
+        }
+        "resume_jobs" => plan_run::resume(
+            ctx,
+            args.p("max_jobs").as_u64().unwrap() as usize,
+            args.p("timeout_s").as_f64().unwrap(),
+        ),
+        _ => Err(Error::Command(format!("暂不支持执行分支 {action}"))),
+    }
+}
+
+pub(super) fn context(rt: &Runtime, args: &Parsed) -> Result<Json> {
+    let ctx = &rt.logistics;
+    let store = district::store(ctx)?;
+    let active = ctx.surface();
+    let target = args.get("surface").as_str();
+    let name = alias(args.get("district"), args.p("bus_id"), "district")?;
+    let action = args.get("action").as_str().unwrap();
+    if name.is_some() && !matches!(action, "create_district" | "switch_district") {
+        return Err(Error::Command(format!("{action} 不接受 district")));
+    }
+    if target.is_some() && !matches!(action, "list_districts" | "switch_surface") {
+        return Err(Error::Command(format!("{action} 不接受 surface")));
+    }
+    let _lock = if action == "list_districts" {
+        None
+    } else {
+        Some(store.lock_game_mutation(Some(&active))?)
+    };
+    match action {
+        "list_districts" => {
+            let query = registry::parse_tool_args(
+                "world_observe",
+                &json!({"scope":"districts","params":{"surface":target}}),
+            )
+            .map_err(Error::Command)?;
+            super::observe::run(rt, &query)
+        }
+        "switch_surface" => {
+            let target = target.ok_or_else(|| Error::Command("需要 surface".into()))?;
+            let mut valid = ctx
+                .perception
+                .list_raw_surfaces(&store.list_known_surfaces())
+                .iter()
+                .any(|row| row["name"].as_str() == Some(target));
+            if !valid && matches!(target, "vulcanus" | "fulgora" | "gleba" | "aquilo") {
+                ctx.bridge()
+                    .call("ensure_planet_surface", json!({"planet": target}))
+                    .map_err(|e| Error::Command(format!("无法切换并初始化星球表面 {target}：{e}")))?;
+                valid = ctx
+                    .perception
+                    .list_raw_surfaces(&store.list_known_surfaces())
+                    .iter()
+                    .any(|row| row["name"].as_str() == Some(target));
+            }
+            if !valid {
+                return Err(Error::Command(format!("找不到表面 {target}")));
+            }
+            ctx.s.write().unwrap().surface = target.into();
+            let did = ctx.active_district_id();
+            Ok(
+                json!({"surface":target,"planet":crate::rules::surface_ctx::canonical_planet(target),
+                "world_file":store.path_for(Some(target)),"district":did,"has_bus":ctx.bus_state(None).is_some()}),
+            )
+        }
+        "switch_district" => {
+            let name = name.ok_or_else(|| Error::Command("需要 district".into()))?;
+            let id = district::district_id(name)?;
+            if ctx.bus_state(Some(&id)).is_none() {
+                return Err(Error::Command(format!("找不到工业区 {name}")));
+            }
+            let mut tx = WorldTransaction::new(format!("switch:{id}"));
+            tx.set_active_district = Some(id.clone());
+            store.commit(&tx, Some(&active))?;
+            Ok(json!({"surface":active,"district":id,"state_file":store.path_for(Some(&active))}))
+        }
+        "create_district" | "init_bus" => {
+            let owner = if action == "create_district" {
+                let id = district::district_id(
+                    name.ok_or_else(|| Error::Command("需要 district".into()))?,
+                )?;
+                if ctx.bus_state(Some(&id)).is_some() {
+                    return Err(Error::Command(format!("工业区 {id} 已存在")));
+                }
+                ctx.with_district(&id)
+            } else {
+                ctx.clone()
+            };
+            ctx.perception.ensure_live()?;
+            let (x, y) = (args.p("origin_x").as_i64(), args.p("origin_y").as_i64());
+            if x.is_some() != y.is_some() {
+                return Err(Error::Command("origin_x、origin_y 需要同时指定".into()));
+            }
+            let lanes: Vec<String> = args
+                .payload
+                .get("initial_lanes")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let supply: IndexMap<String, f64> = args
+                .payload
+                .get("supply")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let mut response =
+                district::init(&owner, x.zip(y), &lanes, &supply, args.p("belt").as_str())?;
+            response["district"] = json!(owner.active_district_id());
+            response["state_file"] = json!(store.path_for(Some(&active)));
+            Ok(response)
+        }
+        _ => unreachable!(),
+    }
+}
+
+
+#[cfg(test)]
+mod bootstrap_stage_schema_tests {
+    use super::registry::parse_tool_args;
+    use serde_json::json;
+
+    #[test]
+    fn bootstrap_starter_accepts_all_self_contained_stages_and_rejects_bad_keys() {
+        assert!(parse_tool_args("bootstrap_starter", &json!({"stage": "power", "options": {"boilers": 4}})).is_ok());
+        assert!(parse_tool_args("bootstrap_starter", &json!({"stage": "red_science", "options": {"target_rate": 0.5}})).is_ok());
+        for stage in [
+            "green_science",
+            "blue_science",
+            "rocket",
+            "platform",
+            "vulcanus",
+            "fulgora",
+            "gleba",
+            "aquilo",
+        ] {
+            let parsed = parse_tool_args("bootstrap_starter", &json!({"stage": stage, "options": {"dry_run": true}}))
+                .unwrap_or_else(|e| panic!("{stage}: {e}"));
+            assert_eq!(parsed.get("stage"), stage);
+            assert_eq!(parsed.p("dry_run"), true);
+        }
+        assert!(parse_tool_args("bootstrap_starter", &json!({"stage": "power", "options": {"layout": "science"}})).is_err());
+        assert!(parse_tool_args("bootstrap_starter", &json!({"stage": "unknown"})).is_err());
+    }
+}

@@ -1,0 +1,39 @@
+{
+  "layout": "shattered_dreadnought",
+  "route_tier": "deep_space",
+  "speed_limit_km_s": 12,
+  "rocket_turret_count": 3,
+  "rocket_targets": [
+    "big-metallic-asteroid",
+    "big-carbonic-asteroid",
+    "big-oxide-asteroid",
+    "medium-metallic-asteroid",
+    "medium-carbonic-asteroid",
+    "medium-oxide-asteroid"
+  ],
+  "railgun_turret_count": 3,
+  "railgun_targets": [
+    "huge-metallic-asteroid",
+    "huge-carbonic-asteroid",
+    "huge-oxide-asteroid",
+    "huge-promethium-asteroid",
+    "big-metallic-asteroid",
+    "big-carbonic-asteroid",
+    "big-oxide-asteroid"
+  ],
+  "gun_turret_count": 4,
+  "fusion_startup": {
+    "solar_panels": 24,
+    "accumulators": 48,
+    "propellant_buffers": 2,
+    "fusion_generators": 2,
+    "unbarrel_recipe": "empty-fluoroketone-cold-barrel",
+    "cooling_recipe": "fluoroketone-cooling",
+    "bill_coolant_barrels": 20,
+    "bill_fusion_cells": 24,
+    "bill_repair_packs": 200
+  },
+  "chunk_dumpers": 3,
+  "collectors": 3,
+  "thrusters": 3
+}

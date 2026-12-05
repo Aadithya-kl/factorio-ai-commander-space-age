@@ -1,0 +1,21 @@
+{
+  "bus": {
+    "x0": 0,
+    "b": 0,
+    "end_x": 36,
+    "lanes": ["iron-plate", "copper-plate", "steel-plate"],
+    "tap": { "lane": 0, "x": 10, "module": "p10:s1", "port": "iron-plate", "rate": 2.0 },
+    "lane_gap": { "lane": 1, "span": [10, 10] },
+    "trunk_gap": [18, 20],
+    "pipe_crossing": { "col": 28, "id": "cr:sulfuric-acid", "fluid": "sulfuric-acid" }
+  },
+  "district_east_growth": {
+    "bounds": [0, -36, 240, 60],
+    "neighbor_blocking": [250, -20, 290, 40],
+    "managed_pipe_corridor": [240, 12, 242, 13]
+  },
+  "terrain_detour": {
+    "wetland_puddle_cols": [12, 15],
+    "lava_sea_cols": [4, 70]
+  }
+}

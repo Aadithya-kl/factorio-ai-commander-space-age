@@ -1,0 +1,1294 @@
+//! 火车采矿送料（含高架铁路多行星适配）：从远矿（最远 2048 格）用 1-N-1 双向列车运矿回总线。
+
+use super::base::{dist_f, dist_i, host_capability, read_store_blob, register_deferred_hook, write_store_blob, Box4, CommitArgs, LogisticsContext};
+use super::fluid::{FluidSupplier, FIRST_WATER};
+use super::mining::{is_supply_err, supply_err, Supplier, SupplyOpts};
+use crate::core::utils::{as_f64, as_i64, lua_list, py_repr, py_round, py_round0, py_tuple_repr, truthy, Error, Json, Map, Result, Tile};
+use crate::geometry::routers::belt_router::FxSet;
+use crate::geometry::routers::rail_router::{place_track_signals, poles_along_rail_checked, route_rail, RailPath, TileTerrain, RAIL_BUDGET};
+use crate::geometry::templates::base::{opposite, Entity, Layout, E, W};
+use crate::geometry::templates::rail::{build_fluid_station, build_train_station, rolling_stock_entities, FluidStationSpec, StationSpec, LOCOMOTIVE, RAIL_RAMP, STRAIGHT_RAIL};
+use crate::perception::scanner::Grid;
+use crate::rules::surface_ctx::canonical_planet;
+use crate::world::DeferredHook;
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+pub const RAIL_MAX_RADIUS: i64 = 2048;
+pub const RAIL_TECHS: [&str; 2] = ["railway", "automated-rail-transportation"];
+pub const ELEVATED_TECH: &str = "elevated-rail";
+pub const FOUNDATION_TECH: &str = "foundation";
+pub const CHUNK_SCAN: i64 = 128;
+
+fn d_two() -> i64 {
+    2
+}
+fn d_true() -> bool {
+    true
+}
+fn d_coal() -> String {
+    "coal".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RailLineRec {
+    pub id: String,
+    pub item: String,
+    pub load_station: String,
+    pub unload_station: String,
+    pub load_at: (i64, i64),
+    pub unload_at: (i64, i64),
+    #[serde(default = "d_two")]
+    pub wagons: i64,
+    #[serde(default)]
+    pub entities: Vec<Entity>,
+    #[serde(default)]
+    pub train_pos: Option<(f64, f64)>,
+    #[serde(default)]
+    pub mine_sid: String,
+    #[serde(default)]
+    pub length_tiles: i64,
+    #[serde(default)]
+    pub turns: i64,
+    #[serde(default)]
+    pub elevated: bool,
+    #[serde(default)]
+    pub ramps: i64,
+    #[serde(default)]
+    pub supports: i64,
+    #[serde(default)]
+    pub foundation_tiles: i64,
+    #[serde(default)]
+    pub fluid_ports: Vec<Json>,
+    #[serde(default)]
+    pub is_fluid: bool,
+    #[serde(default)]
+    pub signals: i64,
+    #[serde(default = "d_coal")]
+    pub fuel_item: String,
+    #[serde(default)]
+    pub pending_schedule: Vec<Json>,
+    #[serde(default = "d_true")]
+    pub train_activated: bool,
+    #[serde(default)]
+    pub pending_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_progress: Option<RailProgress>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RailPhase {
+    Infrastructure,
+    Mine,
+    Stock,
+    Submitted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RailProgress {
+    pub phase: RailPhase,
+    pub job_infra: Option<i64>,
+    pub job_mine: Option<i64>,
+    pub job_train: Option<i64>,
+}
+
+impl RailLineRec {
+    fn fully_submitted(&self) -> bool {
+        match self.rust_progress {
+            Some(p) => p.phase == RailPhase::Submitted,
+            None => !self.mine_sid.is_empty() && self.train_pos.is_some(),
+        }
+    }
+}
+
+// Share game terrain across candidate station pairs only for this supply call.
+// The margin and meltable policy are part of the key; pair-local obstacles,
+// licensed districts and NO_AI zones are still checked for each route.
+type RailChunks = std::rc::Rc<RefCell<HashMap<(i64, i64, i64, bool), FxSet<Tile>>>>;
+
+/// 按 128×128 分块懒加载扫描地图障碍。
+struct LazyBlocker {
+    c: LogisticsContext,
+    margin: i64,
+    ko: Vec<(i64, i64, i64, i64)>,
+    no_ai: Vec<Box4>,
+    static_obs: HashSet<Tile>,
+    allow_meltable: bool,
+    chunks: RailChunks,
+    err: RefCell<Option<Error>>,
+}
+
+impl LazyBlocker {
+    fn is_blocked(&self, t: Tile) -> bool {
+        let (x, y) = t;
+        if self.static_obs.contains(&t) {
+            return true;
+        }
+        if self.ko.iter().any(|k| k.0 <= x && x < k.2 && k.1 <= y && y < k.3) {
+            return true;
+        }
+        let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
+        if self.no_ai.iter().any(|b| b.0 <= fx && fx <= b.2 && b.1 <= fy && fy <= b.3) {
+            return true;
+        }
+        if self.err.borrow().is_some() { return true; }
+        let key = (x.div_euclid(CHUNK_SCAN), y.div_euclid(CHUNK_SCAN), self.margin, self.allow_meltable);
+        if let Some(b) = self.chunks.borrow().get(&key) {
+            return b.contains(&t);
+        }
+        let _timer = crate::core::timing::stage("rail_chunk_scan");
+        let (x0, y0) = (key.0 * CHUNK_SCAN, key.1 * CHUNK_SCAN);
+        let blk = match self.c.scan_grid(x0, y0, x0 + CHUNK_SCAN, y0 + CHUNK_SCAN) {
+            Ok(g) => {
+                let mut b = g.blocked_tiles(self.margin, None);
+                if self.allow_meltable {
+                    b.retain(|t| g.at(*t) != b'M');
+                }
+                b
+            }
+            Err(e) => {
+                self.err.borrow_mut().get_or_insert(e);
+                return true;
+            }
+        };
+        let r = blk.contains(&t);
+        self.chunks.borrow_mut().insert(key, blk);
+        r
+    }
+    fn take_err(&self) -> Result<()> {
+        match self.err.borrow_mut().take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+/// 按 128×128 分块懒加载的 4 级高架地形分类器 + foundation 可填判别。
+struct LazyTerrain {
+    c: LogisticsContext,
+    margin: i64,
+    ko: Vec<(i64, i64, i64, i64)>,
+    no_ai: Vec<Box4>,
+    static_obs: HashSet<Tile>,
+    water_is_support: bool,
+    has_found: bool,
+    chunks: RefCell<HashMap<(i64, i64), (Grid, HashSet<Tile>)>>,
+    err: RefCell<Option<Error>>,
+}
+
+impl LazyTerrain {
+    fn load(&self, key: (i64, i64)) {
+        if self.chunks.borrow().contains_key(&key) {
+            return;
+        }
+        let (x0, y0) = (key.0 * CHUNK_SCAN, key.1 * CHUNK_SCAN);
+        let (x1, y1) = (x0 + CHUNK_SCAN, y0 + CHUNK_SCAN);
+        self.c.ensure_chunks(x0, y0, x1, y1);
+        let mut g = Grid::new(x0, y0, x1, y1);
+        let surf = self.c.surface();
+        let mut gy = y0;
+        while gy < y1 {
+            let mut gx = x0;
+            while gx < x1 {
+                let (ex, ey) = (x1.min(gx + 64), y1.min(gy + 64));
+                match self.c.bridge().call("scan_area", json!({"area": [[gx, gy], [ex, ey]], "surface": surf, "extended": true})) {
+                    Ok(r) => g.put_chunk(r.get("x0").and_then(as_i64).unwrap_or(gx), r.get("y0").and_then(as_i64).unwrap_or(gy), lua_list(r.get("rows").unwrap_or(&Value::Null))),
+                    Err(e) => {
+                        self.err.borrow_mut().get_or_insert(e);
+                    }
+                }
+                gx += 64;
+            }
+            gy += 64;
+        }
+        let humans: HashSet<Tile> = g.human_tiles().into_iter().collect();
+        if !humans.is_empty() {
+            if let Err(e) = self.c.sync_observed_human_tiles(&humans) {
+                self.err.borrow_mut().get_or_insert(e);
+            }
+        }
+        let mut halo = HashSet::new();
+        for (hx, hy) in humans {
+            for dx in -self.margin..=self.margin {
+                for dy in -self.margin..=self.margin {
+                    halo.insert((hx + dx, hy + dy));
+                }
+            }
+        }
+        self.chunks.borrow_mut().insert(key, (g, halo));
+    }
+    fn terrain(&self, t: Tile) -> TileTerrain {
+        let (x, y) = t;
+        if self.ko.iter().any(|k| k.0 <= x && x < k.2 && k.1 <= y && y < k.3) {
+            return TileTerrain::Forbidden;
+        }
+        let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
+        if self.no_ai.iter().any(|b| b.0 <= fx && fx <= b.2 && b.1 <= fy && fy <= b.3) {
+            return TileTerrain::Forbidden;
+        }
+        let key = (x.div_euclid(CHUNK_SCAN), y.div_euclid(CHUNK_SCAN));
+        self.load(key);
+        let ch = self.chunks.borrow();
+        let (g, halo) = &ch[&key];
+        if halo.contains(&t) {
+            return TileTerrain::Forbidden;
+        }
+        let c = g.at(t);
+        if c == b'?' {
+            return TileTerrain::Forbidden;
+        }
+        if self.static_obs.contains(&t) || matches!(c, b'A' | b'X' | b'D' | b'L') {
+            return TileTerrain::SpanOnly;
+        }
+        if matches!(c, b'O' | b'W' | b'I') {
+            return TileTerrain::SupportOnly;
+        }
+        if c == b'~' {
+            return if self.water_is_support { TileTerrain::SupportOnly } else { TileTerrain::SpanOnly };
+        }
+        TileTerrain::Ground
+    }
+    fn foundation_ok(&self, t: Tile) -> bool {
+        if !self.has_found {
+            return false;
+        }
+        let key = (t.0.div_euclid(CHUNK_SCAN), t.1.div_euclid(CHUNK_SCAN));
+        self.load(key);
+        let ch = self.chunks.borrow();
+        let (g, halo) = &ch[&key];
+        !halo.contains(&t) && matches!(g.at(t), b'~' | b'D' | b'L')
+    }
+    fn take_err(&self) -> Result<()> {
+        match self.err.borrow_mut().take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+fn is_rail_err(e: &Error) -> bool {
+    matches!(e, Error::Named(n, _) if n == "RailRouteError")
+}
+
+/// supply() 的可选关键字参数。
+#[derive(Clone)]
+pub struct RailOpts {
+    pub drill: String,
+    pub max_radius: i64,
+    pub wagons: i64,
+    pub min_dist: f64,
+    pub fuel: String,
+    pub extra_avoid: Option<HashSet<Tile>>,
+    pub elevated: String,
+    pub allow_foundation: bool,
+    pub signals: bool,
+}
+
+impl Default for RailOpts {
+    fn default() -> Self {
+        RailOpts { drill: "electric-mining-drill".into(), max_radius: RAIL_MAX_RADIUS, wagons: 2, min_dist: 0.0, fuel: "auto".into(), extra_avoid: None, elevated: "auto".into(), allow_foundation: false, signals: false }
+    }
+}
+
+pub struct RailSupplier {
+    pub c: LogisticsContext,
+    pub sup: Supplier,
+    pub recs: IndexMap<String, RailLineRec>,
+}
+
+impl RailSupplier {
+    pub fn new(c: LogisticsContext, supplier: Option<Supplier>) -> Result<Self> {
+        let sup = match supplier {
+            Some(s) => s,
+            None => Supplier::new(c.clone())?,
+        };
+        let mut r = RailSupplier { c, sup, recs: IndexMap::new() };
+        r.load();
+        Ok(r)
+    }
+
+    fn store_key(&self) -> String {
+        format!("_logistics_rail_direct:{}", self.c.active_district_id())
+    }
+
+    fn load(&mut self) {
+        if self.c.store.is_none() {
+            self.recs = IndexMap::new();
+            return;
+        }
+        let raw = read_store_blob(self.c.store.as_ref(), &self.c.surface(), &self.store_key());
+        let mut recs = IndexMap::new();
+        for (k, v) in raw {
+            if !v.is_object() {
+                continue;
+            }
+            match serde_json::from_value::<RailLineRec>(v) {
+                Ok(r) => {
+                    recs.insert(k, r);
+                }
+                Err(ex) => crate::log_warn!("fai.rail", "跳过无法解析的点对点铁路记录 {}：{}", k, ex),
+            }
+        }
+        self.recs = recs;
+    }
+
+    fn recs_json(&self) -> Json {
+        let mut m = Map::new();
+        for (k, v) in &self.recs {
+            m.insert(k.clone(), serde_json::to_value(v).unwrap_or(Value::Null));
+        }
+        Value::Object(m)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        if self.c.store.is_some() {
+            write_store_blob(self.c.store.as_ref(), &self.c.surface(), &self.store_key(), self.recs_json(), "save_rail_direct")?;
+        }
+        Ok(())
+    }
+
+    pub fn built_entities(&self) -> Vec<Entity> {
+        self.recs.values().flat_map(|r| r.entities.iter().cloned()).collect()
+    }
+
+    fn rail_pole(&self) -> String {
+        let data = self.c.data();
+        if data.poles.contains_key("medium-electric-pole") && self.c.tech().recipe_enabled("medium-electric-pole") {
+            return "medium-electric-pole".into();
+        }
+        self.c.tech().best("pole", &data, None)
+    }
+
+    fn track_pole(&self, elevated: bool) -> String {
+        if elevated && self.c.data().poles.contains_key("big-electric-pole") && self.c.tech().recipe_enabled("big-electric-pole") {
+            return "big-electric-pole".into();
+        }
+        self.rail_pole()
+    }
+
+    fn default_fuel(&self, fuel: &str) -> String {
+        if !fuel.is_empty() && fuel != "auto" {
+            return fuel.into();
+        }
+        let surf = self.c.s.read().unwrap().surface.to_lowercase();
+        if surf == "fulgora" || surf == "aquilo" {
+            for cand in ["rocket-fuel", "solid-fuel"] {
+                if self.c.tech().recipe_enabled(cand) && self.c.data().recipes.contains_key(cand) {
+                    return cand.into();
+                }
+            }
+            return "solid-fuel".into();
+        }
+        "coal".into()
+    }
+
+    fn has_elevated_tech(&self) -> bool {
+        self.c.tech().researched(ELEVATED_TECH) && (self.c.data().recipes.contains_key(RAIL_RAMP) || self.c.tech().recipe_enabled(RAIL_RAMP))
+    }
+
+    /// 在 max_radius 格内挑选候选矿簇：避虫巢、避毁灭者领地、优先储量充足与总线同侧。
+    fn pick_clusters(&self, resource: &str, near: Tile, max_radius: i64, min_dist: f64) -> Result<Vec<Json>> {
+        let res = self.c.bridge().call("scan_resources", json!({"center": {"x": near.0, "y": near.1}, "radius": max_radius, "names": [resource], "limit": 16, "surface": self.c.surface()}))?;
+        let clusters: Vec<Json> = lua_list(res.get("clusters").unwrap_or(&Value::Null)).iter().filter(|c| c.get("resource").and_then(|v| v.as_str()) == Some(resource)).cloned().collect();
+        if clusters.is_empty() {
+            return Err(supply_err(format!("{} 格内找不到 {} 矿", max_radius, resource)));
+        }
+        let ko = self.sup.keepout();
+        let active: Vec<(i64, i64, i64, i64)> = if ko.len() > 3 { ko[..3].to_vec() } else { ko.clone() };
+        let min_south = active.iter().map(|b| b.3).max().unwrap_or(near.1) as f64;
+        let cxy = |c: &Json| (c["center"]["x"].as_f64().unwrap_or(0.0), c["center"]["y"].as_f64().unwrap_or(0.0));
+        let mut usable: Vec<Json> = Vec::new();
+        for c in &clusters {
+            let (cx, cy) = cxy(c);
+            if ko.iter().any(|k| (k.0 as f64) <= cx && cx <= k.2 as f64 && (k.1 as f64) <= cy && cy <= k.3 as f64) {
+                continue;
+            }
+            if min_dist > 0.0 && c.get("dist").and_then(as_f64).unwrap_or(0.0) < min_dist {
+                continue;
+            }
+            usable.push(c.clone());
+        }
+        if usable.is_empty() {
+            if min_dist > 0.0 {
+                return Err(supply_err(format!("{:.0}..{} 格内找不到 {} 矿", min_dist, max_radius, resource)));
+            }
+            usable = clusters;
+        }
+        let clear = self.c.s.read().unwrap().nest_clear as f64;
+        let nests = if clear > 0.0 { self.sup.enemy_nests(near, max_radius as f64 + clear + 64.0) } else { vec![] };
+        let demo = self.c.demolisher_boxes(Some((near.0 as f64, near.1 as f64)), max_radius as f64 + 128.0);
+        let in_demo = |b: Box4| demo.iter().any(|d| b.0 - 16.0 <= d.2 && d.0 <= b.2 + 16.0 && b.1 - 16.0 <= d.3 && d.1 <= b.3 + 16.0);
+        let score = |c: &Json| -> (i64, i64, f64) {
+            let b = lua_list(c.get("box").unwrap_or(&Value::Null));
+            let f = |i: usize| b.get(i).and_then(as_f64).unwrap_or(0.0);
+            let bx = (f(0), f(1), f(2), f(3));
+            let nd = if nests.is_empty() { f64::INFINITY } else { Supplier::nest_dist(bx, &nests) };
+            let warn = if nd < clear { 1 } else { 0 };
+            let demo_pen = if !demo.is_empty() && in_demo(bx) { 4 } else { 0 };
+            let thin = if c.get("amount").and_then(as_f64).unwrap_or(0.0) < 50000.0 { 1 } else { 0 };
+            let north = if cxy(c).1 < min_south - 20.0 { 1 } else { 0 };
+            (demo_pen + warn * 2 + thin, north, c.get("dist").and_then(as_f64).unwrap_or(0.0))
+        };
+        usable.sort_by(|a, b| score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal));
+        Ok(usable)
+    }
+
+    fn pick_fluid_sources(&mut self, fluid: &str, near: Tile, max_radius: i64, min_dist: f64) -> Result<Vec<Json>> {
+        let ctx = self.c.clone();
+        let fl = FluidSupplier::new(ctx, &mut self.sup);
+        let vent = fl.vent_resource(fluid);
+        let offshore = fl.is_offshore_fluid(fluid) || ["water", "lava", "heavy-oil", "ammoniacal-solution"].contains(&fluid);
+        drop(fl);
+        if let Some(v) = vent {
+            return self.pick_clusters(&v, near, max_radius, min_dist);
+        }
+        if !offshore {
+            return Err(supply_err(format!("流体 {} 不能直接野外采集，无法建远距流体铁路线", fluid)));
+        }
+        let shores: Vec<Json> = if fluid == "water" {
+            let raw = self.c.bridge().call("scan_water", json!({"center": {"x": near.0, "y": near.1}, "radius": max_radius, "limit": 24, "surface": self.c.surface()}))?;
+            lua_list(raw.get("shores").unwrap_or(&Value::Null)).to_vec()
+        } else {
+            let raw = self.c.bridge().call("scan_fluid_shores", json!({"center": {"x": near.0, "y": near.1}, "radius": max_radius, "limit": 24, "fluid": fluid, "surface": self.c.surface()}))?;
+            lua_list(raw.get("shores").unwrap_or(&Value::Null)).iter().filter(|sh| matches!(sh.get("fluid"), None | Some(Value::Null)) || sh.get("fluid").and_then(|v| v.as_str()) == Some(fluid)).cloned().collect()
+        };
+        let ko = self.sup.keepout();
+        let mut cands: Vec<Json> = Vec::new();
+        for sh in shores {
+            let Some(pos) = sh.get("pos").filter(|p| p.get("x").is_some() && p.get("y").is_some()) else { continue };
+            let (sx, sy) = (as_f64(&pos["x"]).unwrap_or(0.0), as_f64(&pos["y"]).unwrap_or(0.0));
+            let dist = sh.get("dist").and_then(as_f64).unwrap_or_else(|| (sx - near.0 as f64).hypot(sy - near.1 as f64));
+            if dist > (max_radius + 32) as f64 || (min_dist > 0.0 && dist < min_dist) {
+                continue;
+            }
+            if ko.iter().any(|k| (k.0 as f64) <= sx && sx <= k.2 as f64 && (k.1 as f64) <= sy && sy <= k.3 as f64) {
+                continue;
+            }
+            let (ix, iy) = (py_round0(sx), py_round0(sy));
+            cands.push(json!({"resource": fluid, "center": {"x": sx, "y": sy}, "box": [ix - 4, iy - 4, ix + 4, iy + 4], "dist": dist, "amount": 1_000_000, "shore": true}));
+        }
+        if cands.is_empty() {
+            return Err(supply_err(format!("{} 格内找不到 {} 岸线", max_radius, fluid)));
+        }
+        cands.sort_by(|a, b| a["dist"].as_f64().unwrap_or(0.0).total_cmp(&b["dist"].as_f64().unwrap_or(0.0)));
+        Ok(cands)
+    }
+
+    /// 在 anchor 附近找一块偶数格对齐的空地放车站，且保证铁轨出口前畅通。
+    fn find_station_site(&self, lay: &Layout, anchor: Tile, mode: &str, avoid_boxes: &[(i64, i64, i64, i64)], avoid_tiles: &HashSet<Tile>, max_ring: i64, step: i64) -> Result<(i64, i64)> {
+        let _timer = crate::core::timing::stage("rail_station_site");
+        let (bx0, by0, bx1, by1) = lay.bbox();
+        let (ax, ay) = (anchor.0.div_euclid(2) * 2, anchor.1.div_euclid(2) * 2);
+        let re = lay.info.get("rail_exit").cloned().unwrap_or(Value::Null);
+        let (exit_dx, exit_dy, exit_d) = (re["cx"].as_i64().unwrap_or(0), re["cy"].as_i64().unwrap_or(0), re["d"].as_i64().unwrap_or(0));
+        let ex_vx = if exit_d == E { 1 } else { -1 };
+        let mut cands: Vec<(f64, i64, i64)> = Vec::new();
+        let mut dy = -max_ring;
+        while dy <= max_ring {
+            let mut dx = -max_ring;
+            while dx <= max_ring {
+                let (ox, oy) = (ax + dx, ay + dy);
+                dx += step;
+                if ox.rem_euclid(2) != 0 || oy.rem_euclid(2) != 0 {
+                    continue;
+                }
+                if avoid_boxes.iter().any(|b| !(ox + bx1 <= b.0 || ox + bx0 >= b.2 || oy + by1 <= b.1 || oy + by0 >= b.3)) {
+                    continue;
+                }
+                let d = (ox as f64 + (bx0 + bx1) as f64 / 2.0 - anchor.0 as f64).hypot(oy as f64 + (by0 + by1) as f64 / 2.0 - anchor.1 as f64);
+                cands.push((d, ox, oy));
+            }
+            dy += step;
+        }
+        cands.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        if cands.is_empty() {
+            return Err(supply_err(format!("({}, {}) 周围 {} 格内找不到空地放车站", anchor.0, anchor.1, max_ring)));
+        }
+        let top: Vec<(f64, i64, i64)> = cands.into_iter().take(600).collect();
+        let (sx0, sy0) = (top.iter().map(|c| c.1).min().unwrap() + bx0 - 18, top.iter().map(|c| c.2).min().unwrap() + by0 - 6);
+        let (sx1, sy1) = (top.iter().map(|c| c.1).max().unwrap() + bx1 + 18, top.iter().map(|c| c.2).max().unwrap() + by1 + 6);
+        let g = self.c.scan_grid(sx0, sy0, sx1, sy1)?;
+        let mut blocked = g.blocked_tiles(self.c.s_margin(), None);
+        blocked.extend(self.sup.forbidden_tiles((sx0, sy0, sx1, sy1), true, false, true)?);
+        blocked.extend(avoid_tiles.iter().copied());
+        let mut checked = 0;
+        let p = lay.ports[0].clone();
+        for (_, ox, oy) in top {
+            let mut ok = true;
+            'outer: for y in (oy + by0)..(oy + by1) {
+                for x in (ox + bx0)..(ox + bx1) {
+                    if blocked.contains(&(x, y)) {
+                        ok = false;
+                        break 'outer;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let (ecx, ecy) = (ox + exit_dx, oy + exit_dy);
+            for k in 1..11 {
+                let (rx, ry) = (ecx + 2 * k * ex_vx, ecy);
+                if [-1, 0].iter().any(|dx| [-3, -1, 0, 2].iter().any(|dy| blocked.contains(&(rx + dx, ry + dy)))) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let o = p.outside();
+            let po = (ox + o.0, oy + o.1);
+            let po2 = (ox + 2 * o.0 - p.x, oy + 2 * o.1 - p.y);
+            if blocked.contains(&po) || blocked.contains(&po2) {
+                continue;
+            }
+            let moved = lay.moved(ox, oy);
+            checked += 1;
+            let pre = self.c.bridge().call("check_placement", json!({"entities": self.c.to_specs(&moved.entities), "mode": mode, "surface": self.c.surface()}))?;
+            if pre.get("preflight").and_then(|p| p.get("conflict")).and_then(as_i64).unwrap_or(0) == 0 {
+                return Ok((ox, oy));
+            }
+            if checked >= 20 {
+                break;
+            }
+        }
+        Err(supply_err(format!("({}, {}) 附近试了 {} 处空地都放不下火车站（地形/建筑/矿区冲突）", anchor.0, anchor.1, checked)))
+    }
+
+    fn lazy_blocker(&self, extra: &HashSet<Tile>, allow_meltable: bool, chunks: &RailChunks) -> Result<LazyBlocker> {
+        let mut st: HashSet<Tile> = self.sup.built_entities().iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+        st.extend(extra.iter().copied());
+        st.extend(self.c.bus_entities(None).iter().flat_map(|e| e.tiles().collect::<Vec<_>>()));
+        Ok(LazyBlocker { c: self.c.clone(), margin: self.c.s_margin(), ko: self.sup.keepout(), no_ai: self.c.zones()?.1, static_obs: st, allow_meltable, chunks: chunks.clone(), err: RefCell::new(None) })
+    }
+
+    fn lazy_terrain(&self, extra: &HashSet<Tile>, allow_foundation: bool) -> Result<LazyTerrain> {
+        let mut st: HashSet<Tile> = self.sup.built_entities().iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+        st.extend(extra.iter().copied());
+        st.extend(self.c.bus_entities(None).iter().flat_map(|e| e.tiles().collect::<Vec<_>>()));
+        let surf = self.c.surface().to_lowercase();
+        let has_found = allow_foundation && (self.c.tech().researched(FOUNDATION_TECH) || self.c.tech().recipe_enabled("foundation"));
+        Ok(LazyTerrain {
+            c: self.c.clone(),
+            margin: self.c.s_margin(),
+            ko: self.sup.keepout(),
+            no_ai: self.c.zones()?.1,
+            static_obs: st,
+            water_is_support: ["nauvis", "gleba", "fulgora", "aquilo"].contains(&surf.as_str()),
+            has_found,
+            chunks: RefCell::new(HashMap::new()),
+            err: RefCell::new(None),
+        })
+    }
+
+    pub(crate) fn validate_supply(&self, item: &str, elevated: &str) -> Result<()> {
+        let data = self.c.data();
+        let tech = self.c.tech();
+        let is_fluid = data.is_fluid(item);
+        if !is_fluid && !data.raw_resources_for_surface(&self.c.surface()).contains(item) {
+            return Err(supply_err(format!("火车采矿只支持原矿/煤/废料或可采集流体，{} 不行", item)));
+        }
+        let mut missing: Vec<String> = RAIL_TECHS.iter().filter(|t| !tech.researched(t)).map(|s| s.to_string()).collect();
+        if is_fluid && tech.techs.contains_key("fluid-wagon") && !tech.researched("fluid-wagon") {
+            missing.push("fluid-wagon".into());
+        }
+        if !missing.is_empty() {
+            return Err(supply_err(format!("还没研究铁路科技：{}", missing.join(", "))));
+        }
+        if !["auto", "always", "never"].contains(&elevated) {
+            return Err(supply_err(format!("elevated 只能是 auto / always / never，不能是 {}", crate::core::utils::py_str_repr(elevated))));
+        }
+        if elevated == "always" && !self.has_elevated_tech() {
+            return Err(supply_err("elevated='always' 需要先研究 elevated-rail 科技"));
+        }
+        Ok(())
+    }
+
+    /// 用 1-N-1 双向货运/液罐列车把远矿或远距流体 item 运到总线目标口 target。
+    pub fn supply(&mut self, sid: &str, item: &str, target: Tile, target_d: i64, rate: f64, anchors: &[Tile], mode: &str, belt: &str, o: &RailOpts) -> Result<Json> {
+        let _timer = crate::core::timing::stage("rail_supply");
+        let surface = self.c.surface();
+        let journal = self.c.store.as_ref().map(|s| crate::world::journal::StepJournal::new(
+            &s.path_for(Some(&surface)), sid, "rail-direct"
+        ));
+        if let Some(j) = &journal {
+            if let Some(intent)=j.pending()? {
+                let label=format!("rail:{sid}");
+                let jobs=self.c.bridge().call("job_status",json!({}))?;
+                let known:Vec<_>=lua_list(&jobs).iter().filter(|job|
+                    job["label"]==label && job["mode"]==intent.mode).cloned().collect();
+                return Ok(json!({"ok":false,"id":sid,"state":"needs_reconciliation",
+                    "reason":"之前的铁路请求可能已下发；未重复施工",
+                    "jobs":known,"progress":self.recs.get(sid).and_then(|r|r.rust_progress)}));
+            }
+        }
+        if let Some(r) = self.recs.get(sid) {
+            if !r.fully_submitted() {
+                return Ok(json!({"ok":false,"id":sid,"state":"needs_reconciliation",
+                    "reason":"既有铁路只提交了部分阶段；未重复下发，请先核对游戏施工任务",
+                    "progress":r.rust_progress}));
+            }
+            return Ok(json!({"ok": true, "id": sid, "skipped": "已建过", "load_station": r.load_station, "unload_station": r.unload_station, "is_fluid": r.is_fluid,
+                "job_infra":r.rust_progress.and_then(|p|p.job_infra),"job":r.rust_progress.and_then(|p|p.job_mine),"job_train":r.rust_progress.and_then(|p|p.job_train)}));
+        }
+        self.validate_supply(item, &o.elevated)?;
+        let data = self.c.data();
+        let tech = self.c.tech();
+        let is_fluid = data.is_fluid(item);
+        let pole = self.rail_pole();
+        let use_fuel = self.default_fuel(&o.fuel);
+        let mut inserter = tech.best("inserter", &data, None);
+        if inserter == "inserter" && tech.recipe_enabled("fast-inserter") {
+            inserter = "fast-inserter".into();
+        }
+        let surf = self.c.surface().to_lowercase();
+        let can_elev = o.elevated != "never" && self.has_elevated_tech();
+        let prefer_elev = o.elevated == "always" || (o.elevated == "auto" && can_elev && ["fulgora", "vulcanus", "aquilo"].contains(&surf.as_str()));
+        let clusters = if is_fluid { self.pick_fluid_sources(item, target, o.max_radius, o.min_dist)? } else { self.pick_clusters(item, target, o.max_radius, o.min_dist)? };
+        let idx = self.recs.len() + 1;
+        let load_name = format!("FAI-{}-装-{}", item, idx);
+        let unload_name = format!("FAI-{}-卸-{}", item, idx);
+        let ko_boxes = self.sup.keepout();
+        let active: Vec<(i64, i64, i64, i64)> = if ko_boxes.len() > 3 { ko_boxes[..3].to_vec() } else { ko_boxes.clone() };
+        let min_south = active.iter().map(|b| b.3 + 8).max().unwrap_or(target.1 + 28);
+        let make_station = |st_mode: &str, st_name: &str, facing: i64| -> Result<Layout> {
+            if is_fluid {
+                let mut s = FluidStationSpec::new(st_mode, item, st_name);
+                s.wagons = o.wagons;
+                s.facing = facing;
+                s.pole = pole.clone();
+                s.inserter = inserter.clone();
+                return build_fluid_station(&s, &data);
+            }
+            let mut s = StationSpec::new(st_mode, item, st_name);
+            s.wagons = o.wagons;
+            s.facing = facing;
+            s.belt = belt.into();
+            s.inserter = inserter.clone();
+            s.pole = pole.clone();
+            build_train_station(&s, &data)
+        };
+        struct Chosen {
+            cluster: Json,
+            unload_lay: Layout,
+            unload_world: Layout,
+            ux: i64,
+            uy: i64,
+            unload_tiles: HashSet<Tile>,
+            load_world: Layout,
+            lx: i64,
+            ly: i64,
+            load_tiles: HashSet<Tile>,
+            rpath: RailPath,
+            station_obs: HashSet<Tile>,
+        }
+        let shared_chunks=RailChunks::default();
+        let mut chosen: Option<Chosen> = None;
+        let mut last_err = String::new();
+        'clusters: for cluster in clusters.iter().take(3) {
+            let ore_cx = py_round0(cluster["center"]["x"].as_f64().unwrap_or(0.0));
+            let ore_cy = py_round0(cluster["center"]["y"].as_f64().unwrap_or(0.0));
+            let b = lua_list(cluster.get("box").unwrap_or(&Value::Null));
+            let gi = |i: usize| b.get(i).and_then(as_f64).unwrap_or(0.0) as i64;
+            let (ox0, oy0, ox1, oy1) = (gi(0), gi(1), gi(2), gi(3));
+            let ore_east = ore_cx >= target.0;
+            let unload_facing = if ore_east { W } else { E };
+            let unload_lay = make_station("unload", &unload_name, unload_facing)?;
+            let step_x = if ore_east { 180 } else { -180 };
+            let base_y = (target.1 + 28).max(min_south);
+            let anchors_u = [(target.0, base_y), (target.0 + step_x, base_y), (target.0, base_y + 200), (target.0 + step_x, base_y + 200)];
+            let mut tried_u: Vec<(i64, i64)> = Vec::new();
+            for ua in anchors_u {
+                let (ux, uy) = match self.find_station_site(&unload_lay, ua, mode, &ko_boxes, &HashSet::new(), 140, 6) {
+                    Ok(v) => v,
+                    Err(e) if is_supply_err(&e) => {
+                        last_err = e.to_string();
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                if tried_u.iter().any(|&(px, py)| ((ux - px) as f64).hypot((uy - py) as f64) < 40.0) {
+                    continue;
+                }
+                tried_u.push((ux, uy));
+                let unload_world = unload_lay.moved(ux, uy);
+                let unload_tiles: HashSet<Tile> = unload_world.entities.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+                let ure = unload_lay.info.get("rail_exit").cloned().unwrap_or(Value::Null);
+                let start_c = (ux + ure["cx"].as_i64().unwrap_or(0), uy + ure["cy"].as_i64().unwrap_or(0));
+                let start_d = ure["d"].as_i64().unwrap_or(0);
+                let ore_avoid = (ox0 - 2, oy0 - 2, ox1 + 2, oy1 + 2);
+                let u_rail_y = uy + ure["cy"].as_i64().unwrap_or(0);
+                let primary = if ore_east { E } else { W };
+                for load_facing in [primary, opposite(primary)] {
+                    let load_lay = make_station("load", &load_name, load_facing)?;
+                    let side_x = if load_facing == E { ox0 - load_lay.size().0 - 8 } else { ox1 + 8 };
+                    let lre = load_lay.info.get("rail_exit").cloned().unwrap_or(Value::Null);
+                    let lcy = lre["cy"].as_i64().unwrap_or(0);
+                    let mut la = (side_x, ore_cy);
+                    let dd = ((ore_cy + lcy) - u_rail_y).abs();
+                    if 0 < dd && dd < 30 {
+                        la = (side_x, u_rail_y - lcy);
+                    }
+                    let mut av_boxes = ko_boxes.clone();
+                    av_boxes.push(ore_avoid);
+                    let (lx, ly) = match self.find_station_site(&load_lay, la, mode, &av_boxes, &unload_tiles, 110, 4) {
+                        Ok(v) => v,
+                        Err(e) if is_supply_err(&e) => {
+                            last_err = e.to_string();
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let load_world = load_lay.moved(lx, ly);
+                    let load_tiles: HashSet<Tile> = load_world.entities.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+                    let goal_c = (lx + lre["cx"].as_i64().unwrap_or(0), ly + lcy);
+                    let goal_d = opposite(lre["d"].as_i64().unwrap_or(0));
+                    let pad = 128;
+                    let rbox = (start_c.0.min(goal_c.0) - pad, start_c.1.min(goal_c.1) - pad, start_c.0.max(goal_c.0) + pad, start_c.1.max(goal_c.1) + pad);
+                    let ends: HashSet<Tile> = [-1, 0].iter().flat_map(|dx| [-1, 0].iter().flat_map(move |dy| [(start_c.0 + dx, start_c.1 + dy), (goal_c.0 + dx, goal_c.1 + dy)])).collect();
+                    let station_obs: HashSet<Tile> = unload_tiles.union(&load_tiles).copied().filter(|t| !ends.contains(t)).collect();
+                    let blocker = self.lazy_blocker(&station_obs, false, &shared_chunks)?;
+                    let melt = if surf == "aquilo" { Some(self.lazy_blocker(&station_obs, true, &shared_chunks)?) } else { None };
+                    let mut rpath: Option<RailPath> = None;
+                    let _tg = crate::core::timing::stage("rail_route");
+                    if !prefer_elev {
+                        let rb = melt.as_ref().unwrap_or(&blocker);
+                        let r = route_rail(start_c, start_d, goal_c, goal_d, &|t| rb.is_blocked(t), rbox, RAIL_BUDGET, false, None, None);
+                        rb.take_err()?;
+                        match r {
+                            Ok(p) => rpath = Some(p),
+                            Err(e) if is_rail_err(&e) => last_err = format!("地面铁轨寻路失败：{}", e),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if rpath.is_none() && can_elev {
+                        let lt = self.lazy_terrain(&station_obs, o.allow_foundation)?;
+                        let tf = |t: Tile| lt.terrain(t);
+                        let ff = |t: Tile| lt.foundation_ok(t);
+                        let r = route_rail(start_c, start_d, goal_c, goal_d, &|t| blocker.is_blocked(t), rbox, RAIL_BUDGET, true, Some(&tf), if lt.has_found { Some(&ff) } else { None });
+                        blocker.take_err()?;
+                        lt.take_err()?;
+                        match r {
+                            Ok(p) => rpath = Some(p),
+                            Err(e) if is_rail_err(&e) => last_err = format!("高架铁轨寻路失败：{}", e),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if let Some(rp) = rpath {
+                        chosen = Some(Chosen { cluster: cluster.clone(), unload_lay: unload_lay.clone(), unload_world, ux, uy, unload_tiles: unload_tiles.clone(), load_world, lx, ly, load_tiles, rpath: rp, station_obs });
+                        break 'clusters;
+                    }
+                }
+            }
+        }
+        let Some(ch) = chosen else {
+            return Err(supply_err(if last_err.is_empty() { "找不到可铺设铁轨的车站与路线".to_string() } else { last_err }));
+        };
+        let blocker = self.lazy_blocker(&ch.station_obs, false, &shared_chunks)?;
+        let mut warnings: Vec<String> = Vec::new();
+        if canonical_planet(&surf) == "vulcanus" {
+            let b = lua_list(ch.cluster.get("box").unwrap_or(&Value::Null));
+            let f = |i: usize| b.get(i).and_then(as_f64).unwrap_or(0.0);
+            let cb = (f(0), f(1), f(2), f(3));
+            let (cx, cy) = ((cb.0 + cb.2) / 2.0, (cb.1 + cb.3) / 2.0);
+            let half = (cb.2 - cb.0).max(cb.3 - cb.1) / 2.0;
+            let dboxes = self.c.demolisher_boxes(Some((cx, cy)), half + 16.0 + 256.0);
+            if dboxes.iter().any(|d| cb.0 - 16.0 <= d.2 && d.0 <= cb.2 + 16.0 && cb.1 - 16.0 <= d.3 && d.1 <= cb.3 + 16.0) {
+                warnings.push("告警：所选火山星远矿落入活跃毁灭者领地，施工前请先用 plan_demolisher_killbox 清理".into());
+            }
+        }
+        let rpath = &ch.rpath;
+        let is_elev = rpath.elevated_pieces > 0;
+        let rail_tiles: HashSet<Tile> = rpath.rails.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+        let u_poles: Vec<Tile> = ch.unload_world.entities.iter().filter(|e| data.poles.contains_key(&e.name)).map(|e| e.tile()).collect();
+        let l_poles: Vec<Tile> = ch.load_world.entities.iter().filter(|e| data.poles.contains_key(&e.name)).map(|e| e.tile()).collect();
+        let u_port = ch.unload_world.ports[0].clone();
+        let l_port = ch.load_world.ports[0].clone();
+        let port_keep: HashSet<Tile> = [u_port.outside(), l_port.outside(), target].into_iter().collect();
+        let track_pole = self.track_pole(is_elev);
+        let extra_avoid: HashSet<Tile> = o.extra_avoid.clone().unwrap_or_default();
+        let pole_blocked = |t: Tile| rail_tiles.contains(&t) || ch.unload_tiles.contains(&t) || ch.load_tiles.contains(&t) || port_keep.contains(&t) || extra_avoid.contains(&t) || blocker.is_blocked(t);
+        let (track_poles, power_ok) = poles_along_rail_checked(&rpath.centers, &u_poles, &l_poles, &track_pole, &data, &pole_blocked)?;
+        blocker.take_err()?;
+        if !power_ok {
+            warnings.push(if is_elev { "跨海/跨熔岩高架段超出电杆拉线跨度，远程装货站需本地独立供电（如福尔戈拉避雷网+蓄电池）".into() } else { "沿轨电杆被水域/冰面截断无法贯通，远程装货站需本地独立供电（如阿奎罗本地加热塔/聚变电站）".into() });
+        }
+        let mut bus_poles: Vec<Tile> = anchors.to_vec();
+        bus_poles.extend(self.c.bus_poles(None));
+        let mut link_poles: Vec<Entity> = Vec::new();
+        if !bus_poles.is_empty() && !u_poles.is_empty() {
+            let mut best: Option<(Tile, Tile, f64)> = None;
+            for p in &u_poles {
+                for q in &bus_poles {
+                    let d = dist_i(*p, *q);
+                    if best.map(|b| d < b.2).unwrap_or(true) {
+                        best = Some((*p, *q, d));
+                    }
+                }
+            }
+            let (a, b, _) = best.unwrap();
+            let wire = data.poles[&pole].wire_distance.min(data.poles[&tech.best("pole", &data, None)].wire_distance);
+            let av: HashSet<Tile> = ch.unload_tiles.iter().chain(rail_tiles.iter()).chain(port_keep.iter()).chain(extra_avoid.iter()).copied().collect();
+            link_poles = self.c.pole_line(a, b, &pole, Some(&av), 48, Some(wire))
+                .map_err(|error| match error {
+                    Error::Command(reason) => supply_err(format!("卸货站无法接入电网：{reason}")),
+                    other => other,
+                })?;
+        }
+        let mut planned_infra: Vec<Entity> = ch.unload_world.entities.clone();
+        planned_infra.extend(ch.load_world.entities.iter().cloned());
+        planned_infra.extend(rpath.rails.iter().cloned());
+        planned_infra.extend(track_poles.iter().cloned());
+        planned_infra.extend(link_poles.iter().cloned());
+        let mut infra_tiles: FxSet<Tile> = planned_infra.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+        infra_tiles.extend(extra_avoid.iter().copied());
+        let u_conn: Vec<Entity> = if is_fluid {
+            let ctx = self.c.clone();
+            let fl = FluidSupplier::new(ctx, &mut self.sup);
+            let world_now = fl.world_entities();
+            let goals: HashSet<Tile> = [target].into_iter().collect();
+            let av: FxSet<Tile> = extra_avoid.iter().copied().filter(|t| *t != u_port.outside() && *t != target).collect();
+            let u_pipe = fl.route_leg(item, u_port.outside(), &goals, &world_now, &planned_infra, &av, Some(FIRST_WATER))?;
+            let mut taken: FxSet<Tile> = world_now.iter().chain(planned_infra.iter()).chain(u_pipe.iter()).flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+            taken.extend(port_keep.iter().copied());
+            let mut anc = u_poles.clone();
+            anc.extend(bus_poles.iter().copied());
+            let ea: FxSet<Tile> = extra_avoid.iter().copied().collect();
+            let pp = fl.pump_poles(&u_pipe, &anc, &pole, &mut taken, &ea)?;
+            let mut v = u_pipe;
+            v.extend(pp);
+            v
+        } else {
+            let mut av = infra_tiles.clone();
+            av.remove(&u_port.outside());
+            av.remove(&target);
+            self.sup.route(belt, u_port.outside(), u_port.d, target, target_d, &planned_infra, &av, true, true, None, false, None, None)?
+        };
+        let mut track_signals: Vec<Entity> = Vec::new();
+        if o.signals {
+            if tech.recipe_enabled("rail-signal") {
+                let mut sig_occ: HashSet<Tile> = planned_infra.iter().chain(u_conn.iter()).flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+                sig_occ.extend(extra_avoid.iter().copied());
+                sig_occ.extend(port_keep.iter().copied());
+                let mut cand: HashSet<Tile> = HashSet::new();
+                for e in &rpath.rails {
+                    if e.name != STRAIGHT_RAIL {
+                        continue;
+                    }
+                    let (rcx, rcy) = (e.x + 1, e.y + 1);
+                    if e.d == E || e.d == W {
+                        cand.insert((rcx, rcy + 1));
+                        cand.insert((rcx, rcy - 2));
+                    } else {
+                        cand.insert((rcx + 1, rcy));
+                        cand.insert((rcx - 2, rcy));
+                    }
+                }
+                for ct in cand {
+                    if !sig_occ.contains(&ct) && blocker.is_blocked(ct) {
+                        sig_occ.insert(ct);
+                    }
+                }
+                blocker.take_err()?;
+                track_signals = place_track_signals(rpath, &data, &sig_occ, 32)?;
+            } else {
+                warnings.push("rail-signal 尚未解锁，本次已跳过沿轨自动信号灯布设".into());
+            }
+        }
+        let mut phase1 = planned_infra.clone();
+        phase1.extend(u_conn.iter().cloned());
+        phase1.extend(track_signals.iter().cloned());
+        let cap = host_capability(&self.c, Some(mode), None);
+        let intent=crate::world::journal::Intent{plan:sid.into(),step:"rail-direct".into(),
+            surface:surface.clone(),mode:mode.into(),payload:Some(json!({
+                "item":item,"target":target,"job_label":format!("rail:{sid}"),"total":phase1.len()
+            }))};
+        let terraform_first = !rpath.foundation_tiles.is_empty();
+        if terraform_first {
+            if let Some(j) = &journal {j.begin(&intent)?;}
+            let agent = self.c.s.read().unwrap().agent_id.clone();
+            let tf = self.c.bridge().call("terraform", json!({"tiles": rpath.foundation_tiles.iter().map(|t| json!([t.0, t.1])).collect::<Vec<_>>(), "cliffs": [], "tile_item": "foundation", "mode": mode, "agent": agent, "surface": self.c.surface()}))?;
+            if tf.get("ok") == Some(&json!(false)) || tf.get("accepted") == Some(&json!(false)) {
+                let why = tf.get("reason").filter(|v| truthy(v)).map(|v| if let Value::String(s) = v { s.clone() } else { py_repr(v) }).unwrap_or_else(|| py_repr(&tf));
+                return Err(supply_err(format!("高架桥墩铺设 foundation 失败：{}", why)));
+            }
+            if cap.requires_walkable_corridor && tf.get("queued").map(truthy).unwrap_or(false) {
+                return Ok(json!({"ok": false, "pending_terraform": true, "reason": "高架桥墩 foundation 铺地任务已下发给 AI 角色，待角色铺完后再次调用完成建轨", "foundation_tiles": rpath.foundation_tiles.len(), "terraform": tf}));
+            }
+        }
+        let specs1 = self.c.to_specs(&phase1);
+        let pre = self.c.bridge().call("check_placement", json!({"entities": specs1, "mode": mode, "surface": self.c.surface()}))?;
+        let conflicts: Vec<Json> = lua_list(pre.get("conflicts").unwrap_or(&Value::Null)).to_vec();
+        if !conflicts.is_empty() || pre.get("preflight").and_then(|p| p.get("conflict")).and_then(as_i64).unwrap_or(0) > 0 {
+            let ex3: Vec<String> = conflicts.iter().take(3).map(|c| py_tuple_repr(&[c.get("name").cloned().unwrap_or(Value::Null), c.get("x").cloned().unwrap_or(Value::Null), c.get("y").cloned().unwrap_or(Value::Null), c.get("reason").cloned().unwrap_or(Value::Null)])).collect();
+            return Err(supply_err(format!("铁路 Phase 1 预检冲突 {} 处：[{}]", conflicts.len(), ex3.join(", "))));
+        }
+        if !terraform_first {if let Some(j) = &journal {j.begin(&intent)?;}}
+        let sub1 = self.c.bridge().call("build", json!({"entities": specs1, "mode": mode, "label": format!("rail:{}", sid), "atomic": true, "surface": self.c.surface()}))?;
+        if !sub1.get("accepted").map(truthy).unwrap_or(false) {
+            if !terraform_first && sub1["accepted"]==false {if let Some(j) = &journal {j.clear_after_reconciliation()?;}}
+            return Err(supply_err(format!("游戏拒绝建铁路：{}", sub1.get("reason").map(py_str).unwrap_or_else(|| "None".into()))));
+        }
+        let job1 = sub1.get("job").and_then(as_i64);
+        let rec = RailLineRec {
+            id: sid.into(),
+            item: item.into(),
+            load_station: load_name.clone(),
+            unload_station: unload_name.clone(),
+            load_at: (ch.lx, ch.ly),
+            unload_at: (ch.ux, ch.uy),
+            wagons: o.wagons,
+            entities: phase1.clone(),
+            train_pos: None,
+            mine_sid: String::new(),
+            length_tiles: rpath.length_tiles,
+            turns: rpath.turns,
+            elevated: is_elev,
+            ramps: rpath.ramps,
+            supports: rpath.supports,
+            foundation_tiles: rpath.foundation_tiles.len() as i64,
+            fluid_ports: vec![],
+            is_fluid,
+            signals: track_signals.len() as i64,
+            fuel_item: use_fuel.clone(),
+            pending_schedule: vec![],
+            train_activated: true,
+            pending_mode: String::new(),
+            rust_progress: Some(RailProgress { phase: RailPhase::Infrastructure, job_infra: job1, job_mine:None, job_train:None }),
+        };
+        self.recs.insert(sid.into(), rec);
+        let mut ddu = IndexMap::new();
+        ddu.insert(self.store_key(), self.recs_json());
+        self.c.commit_logistics_artifacts(CommitArgs {
+            description: format!("rail_direct:{}", sid),
+            corridor_id: Some(format!("cor:rail:{}", sid)),
+            corridor_kind: Some("rail_trunk".into()),
+            corridor_entities: rpath.rails.clone(),
+            port_kind: Some(if is_fluid { "fluid".into() } else { "belt".into() }),
+            port_resources: vec![item.into()],
+            port_target: Some(target),
+            connector_id: format!("cor:rail:{}", sid),
+            built_entities: phase1.clone(),
+            module_id: sid.into(),
+            district_data_updates: ddu,
+            ..Default::default()
+        })?;
+        if !cap.requires_walkable_corridor {
+            let id = job1.ok_or_else(|| supply_err("铁路施工缺少游戏任务号"))?;
+            let st1 = self.c.wait_job(id, 30.0)?;
+            let s = st1.get("state");
+            if s.and_then(|v| v.as_str()) != Some("done") {
+                return Err(supply_err(format!("铁路 Phase 1 施工未核实完成：{}", s.map(py_str).unwrap_or_default())));
+            }
+        }
+        let mine_sid = format!("{}:mine", sid);
+        let mine_res = if is_fluid {
+            let lo = l_port.outside();
+            let keys: Vec<String> = self.sup.recs.iter().filter(|(_, r)| r.fluid.as_ref().map(|f| f.fluid == item).unwrap_or(false) && dist_i(r.target, lo) > 256.0).map(|(k, _)| k.clone()).collect();
+            let mut stashed: Vec<(String, super::mining::SupplyRec)> = Vec::new();
+            let mut stashed_ents: Vec<Entity> = Vec::new();
+            for k in keys {
+                if let Some(r) = self.sup.recs.shift_remove(&k) {
+                    stashed_ents.extend(r.entities.iter().cloned());
+                    stashed.push((k, r));
+                }
+            }
+            let ctx = self.c.clone();
+            let res = {
+                let mut fl = FluidSupplier::new(ctx, &mut self.sup);
+                fl.supply(&mine_sid, item, lo, rate, &l_poles, mode, &pole, 0.0, 3, &stashed_ents, true)
+            };
+            if !stashed.is_empty() {
+                for (k, r) in stashed {
+                    self.sup.recs.insert(k, r);
+                }
+                self.sup.save()?;
+            }
+            let res = res?;
+            if !res.get("ok").map(truthy).unwrap_or(false) {
+                return Err(supply_err(format!("远距流体装货站取液管线失败：{}", res.get("reason").map(py_str).unwrap_or_else(|| "None".into()))));
+            }
+            res
+        } else {
+            let res = self.sup.supply(&mine_sid, &[item.to_string()], l_port.outside(), l_port.d, rate, None, &l_poles, mode, belt, &pole, SupplyOpts { drill: o.drill.clone(), tappable: false, share: false, ..Default::default() })?;
+            if !res.get("ok").map(truthy).unwrap_or(false) {
+                return Err(supply_err(format!("远矿装货站采矿送料失败：{}", res.get("reason").map(py_str).unwrap_or_else(|| "None".into()))));
+            }
+            res
+        };
+        let fluid_ports: Vec<Json> = mine_res.get("fluid_ports").filter(|v| truthy(v)).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        {
+            let r = self.recs.get_mut(sid).unwrap();
+            r.mine_sid = mine_sid.clone();
+            r.fluid_ports = fluid_ports.clone();
+            if let Some(p) = &mut r.rust_progress {
+                p.phase = RailPhase::Mine;
+                p.job_mine = mine_res.get("job").and_then(as_i64);
+            }
+        }
+        self.save()?;
+        let stock = rolling_stock_entities(&ch.unload_lay.info, ch.ux, ch.uy);
+        let sub2 = self.c.bridge().call("build", json!({"entities": self.c.to_specs(&stock), "mode": mode, "label": format!("train:{}", sid), "atomic": true, "surface": self.c.surface()}))?;
+        if !sub2.get("accepted").map(truthy).unwrap_or(false) {
+            let conflicts: Vec<_> = lua_list(&sub2["conflicts"]).iter().take(3).collect();
+            return Err(supply_err(format!("游戏拒绝放列车车厢：{}；冲突 {:?}",
+                sub2.get("reason").map(py_str).unwrap_or_else(|| "None".into()), conflicts)));
+        }
+        let job2 = sub2.get("job").and_then(as_i64);
+        let front = stock[0].center();
+        {
+            let r = self.recs.get_mut(sid).unwrap();
+            r.train_pos = Some(front);
+            if let Some(p) = &mut r.rust_progress {
+                p.phase = RailPhase::Stock;
+                p.job_train = job2;
+            }
+        }
+        self.save()?;
+        let schedule = json!([
+            {"station": load_name, "wait_conditions": [{"type": "full", "compare_type": "and"}, {"type": "inactivity", "compare_type": "or", "ticks": 300}]},
+            {"station": unload_name, "wait_conditions": [{"type": "empty", "compare_type": "and"}, {"type": "inactivity", "compare_type": "or", "ticks": 300}]},
+        ]);
+        let train_info: Json;
+        if cap.can_spawn_rolling_stock_directly {
+            let id = job2.ok_or_else(|| supply_err("列车施工缺少游戏任务号"))?;
+            let status = self.c.wait_job(id, 15.0)?;
+            if status["state"] != "done" {
+                return Err(supply_err(format!("列车施工未核实完成：{}", status["state"])));
+            }
+            let ti = self.c.bridge().call("setup_train", json!({"pos": [front.0, front.1], "records": schedule, "fuel_item": use_fuel, "fuel_count": 150, "insert_fuel": true, "request_fuel": false, "auto": true, "surface": self.c.surface()}))?;
+            if !ti.get("ok").map(truthy).unwrap_or(false) {
+                return Err(supply_err(format!("列车时刻表配置失败：{}", ti.get("reason").map(py_str).unwrap_or_else(|| "None".into()))));
+            }
+            let r = self.recs.get_mut(sid).unwrap();
+            r.train_activated = true;
+            r.pending_schedule = vec![];
+            r.pending_mode = String::new();
+            train_info = ti;
+        } else {
+            {
+                let r = self.recs.get_mut(sid).unwrap();
+                r.pending_schedule = schedule.as_array().cloned().unwrap_or_default();
+                r.train_activated = false;
+                r.pending_mode = mode.into();
+            }
+            let try_res = self
+                .c
+                .bridge()
+                .call(
+                    "setup_train",
+                    json!({"pos": [front.0, front.1], "records": schedule, "fuel_item": use_fuel, "fuel_count": 150, "insert_fuel": false,
+                           "request_fuel": !cap.can_spawn_rolling_stock_directly && !cap.requires_walkable_corridor, "auto": true, "surface": self.c.surface()}),
+                )
+                .unwrap_or(json!({}));
+            if try_res.get("ok").map(truthy).unwrap_or(false) {
+                if cap.requires_walkable_corridor {
+                    self.dispatch_character_refuel(front, &use_fuel);
+                }
+                let r = self.recs.get_mut(sid).unwrap();
+                r.train_activated = true;
+                r.pending_schedule = vec![];
+                r.pending_mode = String::new();
+                let mut m = try_res.as_object().cloned().unwrap_or_default();
+                m.insert("activated".into(), json!(true));
+                m.insert("mode".into(), json!(mode));
+                train_info = Value::Object(m);
+            } else {
+                let hook = DeferredHook::new(&format!("rail_direct:{}:spawn_train", sid), "station_built", "spawn_train_and_schedule", crate::world::store::map_from(json!({"line_id": sid, "kind": "direct", "mode": mode})));
+                let hid = hook.hook_id.clone();
+                register_deferred_hook(self.c.store.as_ref(), &self.c.surface(), hook)?;
+                train_info = json!({"pending_mode": mode, "activated": false, "schedule": [load_name, unload_name], "deferred_hook": hid,
+                                    "hint": "已注册 DeferredHook(station_built -> spawn_train_and_schedule)，车厢建完后自动激活（也可调 activate_trains）"});
+            }
+        }
+        if let Some(p) = &mut self.recs.get_mut(sid).unwrap().rust_progress {
+            p.phase = RailPhase::Submitted;
+        }
+        self.save()?;
+        if let Some(j)=&journal {j.clear_after_reconciliation()?;}
+        let mut out = json!({
+            "ok": true, "id": sid, "item": item, "is_fluid": is_fluid, "transport": if is_elev { "elevated-rail" } else { "rail" },
+            "load_station": load_name, "unload_station": unload_name, "load_at": [ch.lx, ch.ly], "unload_at": [ch.ux, ch.uy],
+            "ore_dist": py_round(ch.cluster.get("dist").and_then(as_f64).unwrap_or(0.0), 1), "rail_length": rpath.length_tiles, "rail_turns": rpath.turns,
+            "rail_pieces": rpath.rails.len(), "signals": track_signals.len(), "elevated_pieces": rpath.elevated_pieces, "ramps": rpath.ramps,
+            "supports": rpath.supports, "foundation_tiles": rpath.foundation_tiles.len(), "track_poles": track_poles.len(), "link_poles": link_poles.len(),
+            "unload_belts": if is_fluid { 0 } else { u_conn.len() },
+        });
+        if is_fluid {
+            out["unload_pipes"] = json!(u_conn.len());
+        }
+        out["mine"] = mine_res;
+        out["train"] = train_info;
+        out["job_infra"] = job1.map(|j| json!(j)).unwrap_or(Value::Null);
+        out["job_train"] = job2.map(|j| json!(j)).unwrap_or(Value::Null);
+        if !warnings.is_empty() {
+            out["warnings"] = json!(warnings);
+        }
+        if !fluid_ports.is_empty() {
+            out["fluid_ports"] = json!(fluid_ports);
+        }
+        Ok(out)
+    }
+
+    /// character 模式下派 AI 工程师从背包/材料箱取燃料给机车加油（无角色时不报错）。
+    fn dispatch_character_refuel(&self, pos: (f64, f64), fuel_item: &str) -> Json {
+        let r: Result<Json> = (|| {
+            let mut items = Map::new();
+            items.insert(fuel_item.into(), json!(100));
+            self.c.dispatch_agent_command("supply", json!({"items": items}))?;
+            self.c.dispatch_agent_command("refuel", json!({"position": {"x": pos.0, "y": pos.1}, "radius": 36, "min": 50, "amount": 50, "fuel": fuel_item, "entity_names": [LOCOMOTIVE]}))
+        })();
+        match r {
+            Ok(res) => json!({"ok": true, "fuel": fuel_item, "agent": res}),
+            Err(ex) => {
+                crate::log_debug!("fai.rail", "character 模式机车自动补燃料跳过：{}", ex);
+                json!({"ok": false, "reason": ex.to_string()})
+            }
+        }
+    }
+
+    /// 遍历全部尚未激活的铁路线：写时刻表、补燃料请求或派角色加油并切自动运行。
+    pub fn activate_pending_trains(&mut self, build_mode: Option<&str>) -> Result<Json> {
+        let mut activated = Vec::new();
+        let mut pending = Vec::new();
+        let mut changed = false;
+        let ids: Vec<String> = self.recs.keys().cloned().collect();
+        for id in ids {
+            let rec = self.recs[&id].clone();
+            if rec.train_activated || rec.train_pos.is_none() || rec.pending_schedule.is_empty() {
+                continue;
+            }
+            let bm = build_mode.map(String::from).or_else(|| if rec.pending_mode.is_empty() { None } else { Some(rec.pending_mode.clone()) });
+            let cap = host_capability(&self.c, bm.as_deref(), None);
+            let mode = cap.build_mode.clone();
+            let fuel_item = if rec.fuel_item.is_empty() { self.default_fuel("auto") } else { rec.fuel_item.clone() };
+            let pos = rec.train_pos.unwrap();
+            let res = self.c.bridge().call(
+                "setup_train",
+                json!({"pos": [pos.0, pos.1], "records": rec.pending_schedule, "fuel_item": fuel_item, "fuel_count": 150, "insert_fuel": cap.can_spawn_rolling_stock_directly,
+                       "request_fuel": !cap.can_spawn_rolling_stock_directly && !cap.requires_walkable_corridor, "auto": true, "surface": self.c.surface()}),
+            )?;
+            if res.get("ok").map(truthy).unwrap_or(false) {
+                let mut entry = json!({"id": rec.id, "item": rec.item, "is_fluid": rec.is_fluid, "mode": mode, "fuel_item": fuel_item, "train": res});
+                if cap.requires_walkable_corridor {
+                    entry["refuel"] = self.dispatch_character_refuel(pos, &fuel_item);
+                }
+                let r = self.recs.get_mut(&id).unwrap();
+                r.train_activated = true;
+                r.pending_mode = String::new();
+                changed = true;
+                activated.push(entry);
+            } else {
+                let reason = res.get("reason").filter(|v| truthy(v)).cloned().unwrap_or(json!("机车尚未建成或仍为虚影"));
+                pending.push(json!({"id": rec.id, "item": rec.item, "is_fluid": rec.is_fluid, "mode": mode, "reason": reason}));
+            }
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(json!({"ok": true, "activated_count": activated.len(), "pending_count": pending.len(), "activated": activated, "pending": pending}).pipe_fix())
+    }
+}
+
+/// 转成文本：字符串原样，其它按 repr 形式。
+fn py_str(v: &Json) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => py_repr(other),
+    }
+}
+
+trait PipeFix {
+    fn pipe_fix(self) -> Json;
+}
+impl PipeFix for Json {
+    /// activate_pending_trains 的键序：ok, activated, pending, activated_count, pending_count。
+    fn pipe_fix(self) -> Json {
+        let m = self.as_object().cloned().unwrap_or_default();
+        let mut o = Map::new();
+        for k in ["ok", "activated", "pending", "activated_count", "pending_count"] {
+            if let Some(v) = m.get(k) {
+                o.insert(k.into(), v.clone());
+            }
+        }
+        Value::Object(o)
+    }
+}
+
+pub type DirectRailLogistics = RailSupplier;
+
+#[allow(dead_code)]
+fn _unused() {
+    let _ = dist_f;
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    use crate::core::{Bridge, Settings};
+    use crate::perception::PerceptionEngine;
+    use std::sync::{Arc, RwLock, atomic::{AtomicUsize, Ordering}};
+
+    #[derive(Default)]
+    struct Scans { count: AtomicUsize }
+    impl Bridge for Scans {
+        fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+            if cmd != "scan_area" {return Ok(json!({"missing":0}));}
+            self.count.fetch_add(1, Ordering::Relaxed);
+            let x=args["area"][0][0].as_i64().unwrap();
+            let y=args["area"][0][1].as_i64().unwrap();
+            let width=args["area"][1][0].as_i64().unwrap()-x;
+            let height=args["area"][1][1].as_i64().unwrap()-y;
+            Ok(json!({"x0":x,"y0":y,"rows":vec![".".repeat(width as usize);height as usize],"belts":[]}))
+        }
+    }
+
+    #[test]
+    fn station_pairs_reuse_terrain_but_not_static_obstacles() {
+        let settings=Arc::new(RwLock::new(Settings::default()));
+        let counter=Arc::new(Scans::default());
+        let perception=Arc::new(PerceptionEngine::new(settings.clone(),counter.clone(),None,None));
+        let c=LogisticsContext::new(settings,perception,None,None,None);
+        let shared=RailChunks::default();
+        let make=|margin,static_obs| LazyBlocker {
+            c:c.clone(),margin,ko:vec![],no_ai:vec![],static_obs,
+            allow_meltable:false,chunks:shared.clone(),err:RefCell::new(None)
+        };
+        assert!(!make(2,HashSet::new()).is_blocked((3,3)));
+        let first=counter.count.load(Ordering::Relaxed);
+        assert!(first>0);
+        let next=make(2,HashSet::from([(3,3)]));
+        assert!(next.is_blocked((3,3)));
+        assert!(!next.is_blocked((4,4)));
+        assert_eq!(counter.count.load(Ordering::Relaxed),first);
+        assert!(!make(3,HashSet::new()).is_blocked((4,4)));
+        assert!(counter.count.load(Ordering::Relaxed)>first);
+    }
+
+    #[test]
+    fn phase_record_distinguishes_a_partial_railway_from_submitted_stock() {
+        let legacy = || serde_json::from_value::<RailLineRec>(json!({
+            "id":"p9:s1:in_a","item":"iron-ore","load_station":"load","unload_station":"unload",
+            "load_at":[1,2],"unload_at":[3,4]
+        })).unwrap();
+        let mut line=legacy();
+        assert!(!line.fully_submitted());
+        assert!(serde_json::to_value(&line).unwrap().get("rust_progress").is_none());
+        line.mine_sid="p9:s1:in_a:mine".into();
+        line.train_pos=Some((5.0,6.0));
+        assert!(line.fully_submitted());
+        line.rust_progress=Some(RailProgress {phase:RailPhase::Stock,job_infra:Some(7),job_mine:Some(8),job_train:Some(9)});
+        assert!(!line.fully_submitted());
+        let persisted=serde_json::to_string(&line).unwrap();
+        let mut loaded:RailLineRec=serde_json::from_str(&persisted).unwrap();
+        assert_eq!(loaded.rust_progress.unwrap().job_train,Some(9));
+        assert!(!loaded.fully_submitted());
+        loaded.rust_progress.as_mut().unwrap().phase=RailPhase::Submitted;
+        assert!(loaded.fully_submitted());
+    }
+}

@@ -1,0 +1,1756 @@
+//! 流体送料：给化工产线的原油口、水口铺管线。
+//!
+//! - 先找已建同种流体管网（油田、抽水机管线）还有余量的，从离口最近的普通管道旁接一根支线；
+//! - 没有就新开：原油按需求 ×1.2 在最近油田挑井放抽油机；水在最近岸边放抽水机；
+//! - 管线由 pipe_router 寻路（长距离地下管道串，不贴别的流体网），泵旁与抽油机旁放电线杆沿管线接回电网；
+//! - 施工前把“已有世界 + 新管线”整体跑流体检查，新出现问题就不建。
+
+use super::base::{dist_f, dist_i, host_capability, is_tile_in_boxes, offshore_intake_tiles, Box4, CommitArgs, LogisticsContext};
+use super::mining::{detour_bounds, is_supply_err, supply_err, FluidNet, Supplier, SupplyRec, RING};
+use crate::core::utils::{as_f64, as_i64, as_str_lossy, lua_list, py_repr, py_round, py_round0, py_str_repr, py_tuple_repr, truthy, Error, Json, Map, Result, Tile};
+use crate::geometry::routers::belt_router::FxSet;
+use crate::geometry::routers::pipe_router::{densify, PipeRouter};
+use crate::geometry::templates::base::{add, make, opposite, Entity, E, N, S, W};
+use crate::geometry::templates::fluids::{check_fluids, check_sa_fluids, fluid_role, fluid_tiles, is_fluid_entity, is_sa_fluid_entity, neighbours, ptg_pairs, ptg_spans, rot, FluidReport, PIPE, PTG, PUMP, PUMPJACK_KW, PUMP_KW};
+use crate::geometry::terrain_math::{is_liquid_char, is_meltable_char, planet_terrain_plan, CONCRETE_ITEM, FILL_MAX};
+use crate::perception::scanner::{is_free_ch, Grid};
+use crate::rules::gamedata::GameData;
+use crate::rules::surface_ctx::{canonical_planet, planet_profile};
+use indexmap::IndexMap;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+pub const CRUDE: &str = "crude-oil";
+pub const WATER: &str = "water";
+pub const WELL_FULL: f64 = 300000.0;
+pub const WELL_RATE: f64 = 10.0;
+pub const PUMP_WATER: f64 = 1200.0;
+pub const MARGIN: f64 = 1.2;
+pub const ROUTE_PAD: [i64; 3] = [24, 64, 160];
+pub const ROUTE_BUDGET: [u64; 3] = [400_000, 800_000, 2_500_000];
+pub const OIL_RING: f64 = 768.0;
+pub const GEN_CHUNKS: i64 = 10;
+pub const PUMP_SPAN: i64 = 200;
+pub const FIRST_CRUDE: i64 = 160;
+pub const FIRST_WATER: i64 = 200;
+pub const FIRST_TEE: i64 = 60;
+pub const TEE_FIRSTS: [Option<i64>; 3] = [None, Some(FIRST_TEE), Some(12)];
+pub const TEE_GOALS: usize = 600;
+pub const WATER_TRIES: usize = 4;
+pub const CAP_SLACK: f64 = 1e-3;
+
+type TS = FxSet<Tile>;
+
+pub fn vent_resource_of(fluid: &str) -> Option<&'static str> {
+    match fluid {
+        CRUDE => Some(CRUDE),
+        "sulfuric-acid" => Some("sulfuric-acid-geyser"),
+        "lithium-brine" => Some("lithium-brine"),
+        "fluorine" => Some("fluorine-vent"),
+        _ => None,
+    }
+}
+
+fn is_pipe_err(e: &Error) -> bool {
+    matches!(e, Error::Named(n, _) if n == "PipeRouteError")
+}
+
+fn tile_repr(t: Tile) -> String {
+    format!("({}, {})", t.0, t.1)
+}
+
+fn tiles_of(ents: &[Entity]) -> TS {
+    ents.iter().flat_map(|e| e.tiles().collect::<Vec<_>>()).collect()
+}
+
+/// 方案细节（info 字典）。
+#[derive(Debug, Clone, Default)]
+pub struct PlanInfo {
+    pub source: String,
+    pub root: Option<String>,
+    pub cap: Option<f64>,
+    pub pumpjacks: Option<i64>,
+    pub poles: i64,
+    pub added_cap: Option<f64>,
+    pub path: Vec<Entity>,
+}
+
+pub struct FluidSupplier<'a> {
+    pub c: LogisticsContext,
+    pub sup: &'a mut Supplier,
+}
+
+impl<'a> FluidSupplier<'a> {
+    pub fn new(c: LogisticsContext, sup: &'a mut Supplier) -> Self {
+        FluidSupplier { c, sup }
+    }
+
+    fn data(&self) -> Arc<GameData> {
+        self.c.data()
+    }
+
+    pub fn world_entities(&self) -> Vec<Entity> {
+        let mut v = self.sup.built_entities();
+        v.extend(self.c.bus_entities(None));
+        let district = self.c.active_district_id();
+        let manifolds = self.c.with_snap(|snapshot| {
+            snapshot.plans.values().filter(|p| p.plan.district_id == district)
+                .flat_map(|p| p.plan.steps.iter())
+                .filter(|step| step.status == "done")
+                .filter_map(|step| step.params.get("_chemical_topology")?["added"].as_array())
+                .flatten()
+                .filter_map(|pipe| serde_json::from_value(pipe.clone()).ok())
+                .collect::<Vec<Entity>>()
+        }).unwrap_or_default();
+        v.extend(manifolds);
+        v
+    }
+
+    pub fn nets(&self, fluid: &str) -> Vec<SupplyRec> {
+        self.sup.recs.values().filter(|r| r.fluid.as_ref().map(|f| f.fluid == fluid && f.root == r.id).unwrap_or(false)).cloned().collect()
+    }
+
+    /// 各模块别种流体的外部口：口外两格当成那种流体的管子，后铺的管线才不会贴上去。
+    fn port_stubs(&self, fluid: &str) -> HashSet<Tile> {
+        let data = self.data();
+        let mut out = HashSet::new();
+        let Some(st) = self.c.bus_state(None) else { return out };
+        for m in st.modules.iter().chain(st.detached.iter()) {
+            for p in &m.ports {
+                if !m.external.contains(&p.name) || p.items.is_empty() || p.items[0] == fluid || !data.is_fluid(&p.items[0]) {
+                    continue;
+                }
+                let o = p.outside();
+                out.insert(o);
+                out.insert((2 * o.0 - p.x, 2 * o.1 - p.y));
+            }
+        }
+        out
+    }
+
+    fn module_boxes(&self) -> Vec<(i64, i64, i64, i64)> {
+        let Some(st) = self.c.bus_state(None) else { return vec![] };
+        st.modules.iter().chain(st.detached.iter()).map(|m| (m.x - 1, m.y - 1, m.x + m.width + 1, m.y + m.height + 1)).collect()
+    }
+
+    /// Pure helper: collect straight 1-tile exit rays out of padded module bounding boxes
+    /// for any endpoint (`start` or `goal`) matching an external fluid port on `modules`.
+    fn port_exit_rays(modules: &[crate::geometry::bus_layout::ModuleRec], ends: &HashSet<Tile>, fluid: &str) -> TS {
+        let mut out = TS::default();
+        for m in modules {
+            let (bx0, by0, bx1, by1) = (m.x - 1, m.y - 1, m.x + m.width + 1, m.y + m.height + 1);
+            for p in &m.ports {
+                if !m.external.contains(&p.name)
+                    || p.items.first().map(String::as_str) != Some(fluid)
+                {
+                    continue;
+                }
+                let start = p.outside();
+                if !ends.contains(&start) {
+                    continue;
+                }
+                let outward = if p.kind == "out" { p.d } else { opposite(p.d) };
+                let mut cur = start;
+                for _ in 0..16 {
+                    out.insert(cur);
+                    let inside = bx0 <= cur.0 && cur.0 < bx1 && by0 <= cur.1 && cur.1 < by1;
+                    if !inside {
+                        break;
+                    }
+                    cur = add(cur, outward, 1);
+                }
+            }
+        }
+        out
+    }
+
+    /// Allow recessed external fluid ports (e.g. Aquilo heat-wrapped modules whose padded
+    /// bounding box extends past a fluid stub) to exit cleanly straight out of their module
+    /// box. Real entities (`known`), foreign fluids, `no_ai`, and player margins stay blocked.
+    fn module_port_exit_access(&self, ends: &HashSet<Tile>, fluid: &str) -> TS {
+        let Some(st) = self.c.bus_state(None) else { return TS::default() };
+        let mut out = Self::port_exit_rays(&st.modules, ends, fluid);
+        out.extend(Self::port_exit_rays(&st.detached, ends, fluid));
+        out
+    }
+
+    /// Allow an external chemical inlet to connect through its district's
+    /// reserved bus margin. Live entities, other leases and protected tiles
+    /// still block all pipes in this corridor.
+    fn chemical_socket(&self, start: Tile, fluid: &str) -> Option<(i64, TS)> {
+        let bus = self.c.bus_state(None)?;
+        let port = bus.modules.iter().filter(|m| m.kind == "chemical_cell")
+            .flat_map(|m| m.ports.iter().filter(|p| m.external.contains(&p.name)))
+            .find(|p| p.kind == "in" && p.items.len() == 1 && p.items[0] == fluid && p.outside() == start)?;
+        let outward = opposite(port.d);
+        Some((outward, self.c.district_port_access(start, Some(outward))?))
+    }
+
+    fn aquilo_overlay_flags(&self) -> (bool, bool) {
+        if canonical_planet(&self.c.surface()) != "aquilo" {
+            return (false, false);
+        }
+        let tech = self.c.tech();
+        let allow_meltable = tech.recipe_enabled("concrete");
+        let allow_ocean = allow_meltable && tech.recipe_enabled("ice-platform");
+        (allow_meltable, allow_ocean)
+    }
+
+    fn rewrite_aquilo_grid(grid: &mut Grid, allow_meltable: bool, allow_ocean: bool) {
+        if !allow_meltable && !allow_ocean {
+            return;
+        }
+        for cell in &mut grid.cells {
+            if (allow_meltable && *cell == b'M') || (allow_ocean && *cell == b'I') {
+                *cell = b'.';
+            }
+        }
+    }
+
+    fn scan_grid_aquilo(&self, x0: i64, y0: i64, x1: i64, y1: i64, allow_ocean: bool) -> Result<Grid> {
+        let mut g = self.c.scan_grid(x0, y0, x1, y1)?;
+        let (allow_meltable, ocean_cap) = self.aquilo_overlay_flags();
+        Self::rewrite_aquilo_grid(&mut g, allow_meltable, allow_ocean && ocean_cap);
+        Ok(g)
+    }
+
+    fn aquilo_fillable_in_box(&self, bx: (i64, i64, i64, i64), allow_ocean: bool) -> Result<Option<TS>> {
+        let (allow_meltable, ocean_cap) = self.aquilo_overlay_flags();
+        if !allow_meltable {
+            return Ok(None);
+        }
+        let g = self.c.scan_grid(bx.0, bx.1, bx.2, bx.3)?;
+        let (_, no_ai) = self.c.zones()?;
+        let margin = self.c.s_margin().max(2);
+        let mut out = TS::default();
+        for y in bx.1..bx.3 {
+            for x in bx.0..bx.2 {
+                let tile = (x, y);
+                let ch = g.at(tile);
+                if ch != b'M' && !(allow_ocean && ocean_cap && ch == b'I') {
+                    continue;
+                }
+                if is_tile_in_boxes(tile, &no_ai)
+                    || (-margin..=margin).any(|dx| (-margin..=margin).any(|dy| g.at((x + dx, y + dy)) == b'H'))
+                {
+                    continue;
+                }
+                out.insert(tile);
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Aquilo 实体模式下若预检只报 meltable/water，则为本次管线/抽油机/电杆脚下自动铺设 concrete（跨海时先铺 ice-platform 再盖 concrete）。
+    fn ensure_aquilo_ground(
+        &self,
+        planned: &[Entity],
+        mode: &str,
+        label: &str,
+        conflicts: &[Json],
+        pf: i64,
+        pre: &Json,
+    ) -> Result<bool> {
+        if mode != "instant" || pf <= 0 || conflicts.is_empty() {
+            return Ok(false);
+        }
+        let (allow_meltable, allow_ocean) = self.aquilo_overlay_flags();
+        if !allow_meltable {
+            return Ok(false);
+        }
+        if pre["preflight"]["self_block"].as_i64().unwrap_or(0) != 0
+            || pre["preflight"]["player_block"].as_i64().unwrap_or(0) != 0
+        {
+            return Ok(false);
+        }
+        let only_ground = conflicts.iter().all(|row| {
+            matches!(row["reason"].as_str(), Some("meltable" | "water"))
+                && row["name"].as_str() != Some("offshore-pump")
+        });
+        if !only_ground {
+            return Ok(false);
+        }
+        let mut intake: HashSet<Tile> = HashSet::new();
+        for e in planned.iter().filter(|e| e.name == "offshore-pump") {
+            intake.insert(e.tile());
+            intake.extend(offshore_intake_tiles(e.tile(), e.d));
+        }
+        let cells: Vec<Tile> = planned
+            .iter()
+            .filter(|e| e.name != "offshore-pump")
+            .flat_map(Entity::tiles)
+            .filter(|t| !intake.contains(t))
+            .collect();
+        if cells.is_empty() {
+            return Ok(false);
+        }
+        let margin = self.c.s_margin().max(2);
+        let x0 = cells.iter().map(|t| t.0).min().unwrap() - margin;
+        let y0 = cells.iter().map(|t| t.1).min().unwrap() - margin;
+        let x1 = cells.iter().map(|t| t.0).max().unwrap() + 1 + margin;
+        let y1 = cells.iter().map(|t| t.1).max().unwrap() + 1 + margin;
+        let g = self.c.scan_grid(x0, y0, x1, y1)?;
+        let (_, no_ai) = self.c.zones()?;
+        let mut tiles = BTreeMap::new();
+        for tile in cells {
+            let ch = g.at_char(tile);
+            // On Aquilo, 'R' (vent/oil well) and 'T' (lithium-iceberg) overwrite 'M' in scan_grid
+            // even though the underlying ground tile is meltable ice/snow requiring concrete.
+            let mapped = if is_meltable_char(ch) || matches!(ch, 'T' | 'R') {
+                Some('M')
+            } else if allow_ocean && is_liquid_char(ch) {
+                Some(ch)
+            } else {
+                None
+            };
+            let Some(ground_ch) = mapped else {
+                continue;
+            };
+            if is_tile_in_boxes(tile, &no_ai)
+                || (-margin..=margin)
+                    .any(|dx| (-margin..=margin).any(|dy| g.at((tile.0 + dx, tile.1 + dy)) == b'H'))
+            {
+                return Ok(false);
+            }
+            tiles.insert(tile, ground_ch);
+        }
+        if tiles.is_empty() || tiles.len() as i64 > FILL_MAX {
+            return Ok(false);
+        }
+        let surface = self.c.surface();
+        let plan = planet_terrain_plan(&surface, &tiles, &[], CONCRETE_ITEM, false)?;
+        let tech = self.c.tech();
+        if plan["bom"].as_object().is_none_or(|bom| bom.keys().any(|item| !tech.recipe_enabled(item))) {
+            return Ok(false);
+        }
+        let agent = self.c.settings().agent_id;
+        let mut filled = false;
+        for stage in lua_list(&plan["stages"]) {
+            let mut payload = stage.clone();
+            payload["mode"] = json!("instant");
+            payload["surface"] = json!(surface);
+            payload["agent"] = json!(agent);
+            payload["request_id"] = json!(format!("{label}:aquilo-ground"));
+            let res = self.c.bridge().call("terraform", payload)?;
+            if ["tiles", "overlay_done"]
+                .iter()
+                .any(|k| res[*k].as_u64().is_some_and(|n| n > 0))
+            {
+                filled = true;
+            }
+        }
+        Ok(filled)
+    }
+
+    fn router<'d>(&self, data: &'d GameData, fluid: &str, bx: (i64, i64, i64, i64), world: &[Entity], planned: &[Entity], avoid: &TS, ends: &HashSet<Tile>, access: Option<&TS>, allow_ocean: bool) -> Result<PipeRouter<'d>> {
+        let (x0, y0, x1, y1) = bx;
+        let g = self.scan_grid_aquilo(x0, y0, x1, y1, allow_ocean)?;
+        let mut blocked = g.blocked_tiles(self.c.s_margin(), None);
+        blocked.extend(self.sup.forbidden_with_access(bx, false, false, true, access)?);
+        blocked.extend(avoid.iter().copied());
+        let all: Vec<Entity> = world.iter().chain(planned.iter()).cloned().collect();
+        let mut known: TS = tiles_of(&all);
+        if let Some(non_fluid) = self.c.with_snap(|snap| {
+            snap.assets.assets.values()
+                .filter(|a| !is_sa_fluid_entity(&a.name))
+                .flat_map(|a| (a.x..a.x + a.w).flat_map(move |ax| (a.y..a.y + a.h).map(move |ay| (ax, ay))))
+                .collect::<Vec<_>>()
+        }) {
+            known.extend(non_fluid);
+        }
+        blocked.extend(known.iter().copied());
+        for (bx0, by0, bx1, by1) in self.module_boxes() {
+            if bx0 < x1 && x0 < bx1 && by0 < y1 && y0 < by1 {
+                for x in bx0.max(x0)..bx1.min(x1) {
+                    for y in by0.max(y0)..by1.min(y1) {
+                        if !ends.contains(&(x, y)) && access.is_none_or(|access| !access.contains(&(x, y))) {
+                            blocked.insert((x, y));
+                        }
+                    }
+                }
+            }
+        }
+        let (_, mut foreign) = fluid_tiles(&all, Some(fluid));
+        // A registered underground end can only mix at its exposed face.
+        // Its full footprint remains blocked, and span checks still protect the buried line.
+        let mut underground_faces = Vec::new();
+        for pipe in all.iter().filter(|e| e.name == PTG) {
+            if foreign.remove(&pipe.tile()) {
+                underground_faces.push(add(pipe.tile(), pipe.d, 1));
+            }
+        }
+        foreign.extend(self.port_stubs(fluid));
+        let visible_belts = g.belt_tiles(data);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if g.at((x, y)) == b'A' && !known.contains(&(x, y)) && !visible_belts.contains(&(x, y)) {
+                    foreign.insert((x, y));
+                }
+            }
+        }
+        let allp: Vec<Entity> = all.iter().filter(|e| e.name == PTG).cloned().collect();
+        let ptg_tiles: HashMap<Tile, i64> = allp.iter().map(|e| (e.tile(), if e.d == 4 || e.d == 12 { 0 } else { 1 })).collect();
+        let near: FxSet<Tile> = neighbours(&foreign).into_iter().chain(underground_faces).collect();
+        let mut router = PipeRouter::new(data, fluid, (x0, y0, x1 - 1, y1 - 1), blocked, near, &ptg_spans(&allp), ptg_tiles);
+        router.set_underground_barriers(g.underground_barriers());
+        if canonical_planet(&self.c.surface()) == "aquilo" {
+            router.set_prefer_surface(true);
+        }
+        Ok(router)
+    }
+
+    fn route(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS, first: Option<i64>) -> Result<Vec<Entity>> {
+        let pts: Vec<Tile> = std::iter::once(start).chain(goals.iter().copied()).collect();
+        let occ: HashSet<Tile> = world.iter().chain(planned.iter()).filter(|e| is_sa_fluid_entity(&e.name)).flat_map(|e| e.tiles().collect::<Vec<_>>()).collect();
+        let back: Vec<i64> = [N, E, S, W].into_iter().filter(|d| occ.contains(&add(start, opposite(*d), 1))).collect();
+        let socket = self.chemical_socket(start, fluid);
+        let start_d = socket.as_ref().map(|(direction, _)| *direction)
+            .or_else(|| (back.len() == 1).then(|| back[0]));
+        let mut err = String::new();
+        let (mnx, mxx) = (pts.iter().map(|p| p.0).min().unwrap(), pts.iter().map(|p| p.0).max().unwrap());
+        let (mny, mxy) = (pts.iter().map(|p| p.1).min().unwrap(), pts.iter().map(|p| p.1).max().unwrap());
+        let mut bb: Vec<((i64, i64, i64, i64), u64)> = ROUTE_PAD.iter().zip(ROUTE_BUDGET.iter()).map(|(&pad, &b)| ((mnx - pad, mny - pad, mxx + pad + 1, mxy + pad + 1), b)).collect();
+        let wide = detour_bounds(bb.last().unwrap().0, (mnx, mny), (mxx, mxy), &self.sup.keepout());
+        if wide != bb.last().unwrap().0 {
+            bb.push((wide, *ROUTE_BUDGET.last().unwrap()));
+        }
+        let ends: HashSet<Tile> = pts.iter().copied().collect();
+        let mut combined_access = self.module_port_exit_access(&ends, fluid);
+        if let Some((_, ref sock_access)) = socket {
+            combined_access.extend(sock_access.iter().copied());
+        }
+        let access_ref = (!combined_access.is_empty()).then_some(&combined_access);
+        let data = self.data();
+        let ocean_modes: &[bool] = if self.aquilo_overlay_flags().1 { &[false, true] } else { &[false] };
+        for &allow_ocean in ocean_modes {
+            for &(bx, budget) in &bb {
+                let mut extra = TS::default();
+                for _ in 0..6 {
+                    let mut av = avoid.clone();
+                    av.extend(extra.iter().copied());
+                    let _tg = crate::core::timing::stage("pipe_route");
+                    let mut router = self.router(&data, fluid, bx, world, planned, &av, &ends, access_ref, allow_ocean)?;
+                    let path = match router.route_with_socket(start, goals, budget, start_d, socket.is_some()) {
+                        Ok(p) => p,
+                        Err(e) if is_pipe_err(&e) => {
+                            err = e.to_string();
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let bad = Self::self_issues(&path);
+                    if bad.is_empty() {
+                        match router.with_pumps(&path, first, PUMP_SPAN) {
+                            Ok(p) => return Ok(p),
+                            Err(e) if is_pipe_err(&e) => {
+                                err = e.to_string();
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    extra.extend(bad);
+                }
+            }
+        }
+        Err(supply_err(format!("{} 管线 {} 找不到路线：{}", fluid, tile_repr(start), err.chars().take(160).collect::<String>())))
+    }
+
+    /// 当前表面能否用 offshore-pump 直接抽取该流体。
+    pub fn is_offshore_fluid(&self, fluid: &str) -> bool {
+        planet_profile(&self.c.surface()).offshore_fluid.as_deref() == Some(fluid)
+    }
+
+    /// 当前表面能否用抽油机采集该流体喷口，返回资源名。
+    pub fn vent_resource(&self, fluid: &str) -> Option<String> {
+        if fluid == CRUDE {
+            return Some(CRUDE.into());
+        }
+        if fluid == "sulfuric-acid" {
+            return if planet_profile(&self.c.surface()).name == "vulcanus" { Some("sulfuric-acid-geyser".into()) } else { None };
+        }
+        vent_resource_of(fluid).map(String::from)
+    }
+
+    fn check_fluid_net(&self, ents: &[Entity], fed: bool) -> FluidReport {
+        let data = self.data();
+        let sa_present = ents.iter().any(|e| is_sa_fluid_entity(&e.name) && !is_fluid_entity(&e.name));
+        if sa_present {
+            let v: Vec<Entity> = ents.iter().filter(|e| is_sa_fluid_entity(&e.name)).cloned().collect();
+            return check_sa_fluids(&v, &data, fed);
+        }
+        let v: Vec<Entity> = ents.iter().filter(|e| is_fluid_entity(&e.name)).cloned().collect();
+        check_fluids(&v, &data, fed)
+    }
+
+    fn extent_issues(&self, world: &[Entity], path: &[Entity]) -> Vec<String> {
+        let before: HashSet<Option<Tile>> = self.check_fluid_net(world, false).issues.iter().filter(|i| i.kind == "fluid_extent").map(|i| i.at).collect();
+        let all: Vec<Entity> = world.iter().chain(path.iter()).cloned().collect();
+        self.check_fluid_net(&all, false).issues.iter().filter(|i| i.kind == "fluid_extent" && !before.contains(&i.at)).map(|i| i.detail.clone()).collect()
+    }
+
+    /// 路线自己和自己打架：同一格两个实体、地下管道配错。返回要封掉的格子。
+    fn self_issues(path: &[Entity]) -> HashSet<Tile> {
+        let mut seen: HashSet<Tile> = HashSet::new();
+        let mut bad = HashSet::new();
+        for e in path {
+            if !seen.insert(e.tile()) {
+                bad.insert(e.tile());
+            }
+        }
+        let (_, issues) = ptg_pairs(path);
+        bad.extend(issues.iter().filter_map(|i| i.at));
+        bad
+    }
+
+    // ---- 油田 / 气泉 / 卤水喷口 ----
+
+    /// 流体井簇，按离 near 的直线距离排序。近处没有就在外圈 8 点再扫。
+    pub fn oil_clusters(&self, near: Tile, resource: &str) -> Result<Vec<Json>> {
+        let mut found = self.sup.clusters(resource, near, 512)?;
+        if found.is_empty() {
+            for k in 0..8 {
+                let a = k as f64 * std::f64::consts::PI / 4.0;
+                let p = (py_round0(near.0 as f64 + OIL_RING * a.cos()), py_round0(near.1 as f64 + OIL_RING * a.sin()));
+                found.extend(self.sup.clusters(resource, p, 512)?);
+            }
+        }
+        let mut out: Vec<(f64, Json)> = Vec::new();
+        let mut seen: HashSet<Vec<i64>> = HashSet::new();
+        for cl in found {
+            let key: Vec<i64> = lua_list(cl.get("box").unwrap_or(&Value::Null)).iter().map(|v| as_f64(v).unwrap_or(0.0) as i64).collect();
+            if !seen.insert(key) {
+                continue;
+            }
+            let c = cl.get("center").cloned().unwrap_or(Value::Null);
+            let d = dist_f((c.get("x").and_then(as_f64).unwrap_or(0.0), c.get("y").and_then(as_f64).unwrap_or(0.0)), (near.0 as f64, near.1 as f64));
+            let mut m = cl.as_object().cloned().unwrap_or_default();
+            m.insert("dist".into(), json!(d));
+            out.push((d, Value::Object(m)));
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Ok(out.into_iter().map(|(_, v)| v).collect())
+    }
+
+    fn well_walls(&self) -> Result<Vec<(i64, i64, i64, i64)>> {
+        let mut walls = self.sup.keepout();
+        let (_, no_ai) = self.c.zones()?;
+        walls.extend(no_ai.iter().map(|b| (b.0.floor() as i64, b.1.floor() as i64, b.2.ceil() as i64, b.3.ceil() as i64)));
+        Ok(walls)
+    }
+
+    /// 离 near 最近、有能用流体井的 3 片井田里的井（抽油机 3x3 落在禁区里的井不要）。
+    pub fn wells(&self, near: Tile, resource: &str) -> Result<Vec<(i64, i64, f64)>> {
+        let mut out = self.wells_inner(near, resource)?;
+        if out.is_empty() {
+            let r = self.c.bridge().call("generate_chunks", json!({"center": {"x": near.0, "y": near.1}, "chunks": GEN_CHUNKS, "surface": self.c.surface()}))?;
+            if r.get("missing").filter(|v| truthy(v)).and_then(as_i64).unwrap_or(0) > 0 {
+                out = self.wells_inner(near, resource)?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn hazard_info(&self, target: Tile, radius: f64) -> (f64, Vec<(f64, f64)>, Vec<Box4>) {
+        let clear = self.c.s.read().unwrap().nest_clear as f64;
+        let nests = if clear > 0.0 { self.sup.enemy_nests(target, radius + clear + 64.0) } else { vec![] };
+        let mut demo = Vec::new();
+        if canonical_planet(&self.c.surface()) == "vulcanus" {
+            demo = self.c.demolisher_boxes(Some((target.0 as f64, target.1 as f64)), radius + 128.0);
+        }
+        (clear, nests, demo)
+    }
+
+    /// (是否安全, 到最近虫巢的距离)：在毁灭者危险框内或离虫巢不到 clear 都算不安全。
+    fn point_safe(x: f64, y: f64, clear: f64, nests: &[(f64, f64)], demo: &[Box4], pad: f64) -> (bool, f64) {
+        let in_demo = demo.iter().any(|d| x + pad >= d.0 - 16.0 && x - pad <= d.2 + 16.0 && y + pad >= d.1 - 16.0 && y - pad <= d.3 + 16.0);
+        let nd = nests.iter().map(|&(nx, ny)| (x - nx).hypot(y - ny)).fold(f64::INFINITY, f64::min);
+        (!in_demo && nd >= clear, nd)
+    }
+
+    fn wells_inner(&self, near: Tile, resource: &str) -> Result<Vec<(i64, i64, f64)>> {
+        let walls = self.well_walls()?;
+        let clear = self.c.s.read().unwrap().nest_clear as f64;
+        let max_clusters = if clear > 0.0 { 6 } else { 3 };
+        let ok = |x: i64, y: i64| !walls.iter().any(|b| b.0 <= x + 1 && x - 1 < b.2 && b.1 <= y + 1 && y - 1 < b.3);
+        let mut out = Vec::new();
+        let mut seen: HashSet<Tile> = HashSet::new();
+        let mut used = 0;
+        for cl in self.oil_clusters(near, resource)? {
+            if used >= max_clusters {
+                break;
+            }
+            let b: Vec<i64> = lua_list(cl.get("box").unwrap_or(&Value::Null)).iter().map(|v| as_f64(v).unwrap_or(0.0) as i64).collect();
+            let r = self.c.bridge().call("resource_entities", json!({"area": [[b[0] - 4, b[1] - 4], [b[2] + 4, b[3] + 4]], "name": resource, "surface": self.c.surface()}))?;
+            let mut got = 0;
+            for w in lua_list(r.get("entities").unwrap_or(&Value::Null)) {
+                let (x, y) = (w.get("x").and_then(as_f64).unwrap_or(0.0).floor() as i64, w.get("y").and_then(as_f64).unwrap_or(0.0).floor() as i64);
+                if seen.contains(&(x, y)) || !ok(x, y) {
+                    continue;
+                }
+                seen.insert((x, y));
+                out.push((x, y, w.get("amount").and_then(as_f64).unwrap_or(0.0)));
+                got += 1;
+            }
+            if got > 0 {
+                used += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    /// 挑流体井放抽油机：[(抽油机, 出口格, 产量)], 总产量。安全井优先、离口近优先。
+    pub fn pick_pumpjacks(&self, target: Tile, need: f64, avoid: &TS, fluid: &str, resource: &str) -> Result<(Vec<(Entity, Tile, f64)>, f64)> {
+        self.pick_wells(target, need, avoid, fluid, resource, None)
+    }
+
+    /// New wells in a plan-owned zone never fall back to an unsafe deposit.
+    pub(crate) fn pick_leased_crude_wells(&self, target: Tile, need: f64, lease: crate::core::BoxI) -> Result<(Vec<(Entity, Tile, f64)>, f64)> {
+        self.pick_wells(target, need, &TS::default(), CRUDE, CRUDE, Some(lease))
+    }
+
+
+    /// Deterministic nearest safe freshwater source for one plan-owned site.
+    /// Terrain is already generated; never acquire a separate lease or claim
+    /// a shared pump through this construction job.
+    pub(crate) fn pick_leased_water(
+        &self, targets: &[Tile], need: f64, lease: crate::core::BoxI, mode: &str,
+    ) -> Result<(Entity, Tile)> {
+        if targets.is_empty() || !need.is_finite() || !(0.0 < need && need <= PUMP_WATER)
+            || !self.is_offshore_fluid(WATER)
+        {
+            return Err(supply_err("unsupported local freshwater demand"));
+        }
+        let around = |axis: usize, low: bool| {
+            let mut values: Vec<_> = targets.iter().map(|p| if axis == 0 { p.0 } else { p.1 }).collect();
+            values.sort_unstable();
+            if values[values.len() - 1] - values[0] > 188 {
+                let middle = values[values.len() / 2];
+                if low { middle - 94 } else { middle + 95 }
+            } else if low {
+                values[values.len() - 1] - 94
+            } else {
+                values[0] + 95
+            }
+        };
+        let (x0,y0,x1,y1) = (lease.x0.max(around(0,true)),lease.y0.max(around(1,true)),
+                             lease.x1.min(around(0,false)),lease.y1.min(around(1,false)));
+        if x0 >= x1 || y0 >= y1 { return Err(supply_err("water terminals exceed local window")); }
+        let grid = self.c.scan_grid(x0-1,y0-1,x1+1,y1+1)?;
+        let blocked = grid.blocked_tiles(self.c.s_margin(),None);
+        let forbid = self.sup.forbidden_tiles((x0,y0,x1,y1),true,false,true)?;
+        let target = ((x0 + x1) / 2, (y0 + y1) / 2);
+        let (clear,nests,demo) = self.hazard_info(target,256.0);
+        let mut sites = Vec::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let t = (x,y);
+                let free = |p: Tile| lease.contains_tile(p) && x0 <= p.0 && p.0 < x1 && y0 <= p.1 && p.1 < y1
+                    && is_free_ch(grid.at(p)) && !blocked.contains(&p) && !forbid.contains(&p);
+                if !free(t) || !Self::point_safe(x as f64,y as f64,clear,&nests,&demo,1.5).0 {
+                    continue;
+                }
+                for d in [N,E,S,W] {
+                    let outlet = add(t,opposite(d),1);
+                    if !free(outlet) || !offshore_intake_tiles(t, d)
+                        .iter().all(|p| lease.contains_tile(*p) && !forbid.contains(p) && matches!(grid.at(*p), b'~' | b'W'))
+                    {
+                        continue;
+                    }
+                    let distance = |p: Tile| (p.0-outlet.0).abs()+(p.1-outlet.1).abs();
+                    if targets.iter().any(|&p| distance(p) < 3) { continue; }
+                    let cost = targets.iter().map(|&p| distance(p)).sum::<i64>();
+                    let key = (cost,y,x,d);
+                    sites.push((key,outlet));
+                }
+            }
+        }
+        sites.sort_unstable_by_key(|(key, _)| *key);
+        let data = self.data();
+        let surface = self.c.surface();
+        for ((_,y,x,d),outlet) in sites.into_iter().take(64) {
+            let pump = make(&data,"offshore-pump",x,y,d)?.role(&fluid_role(WATER));
+            let check = self.c.bridge().call("check_placement", json!({
+                "surface":surface, "mode":mode, "entities":self.c.to_specs(std::slice::from_ref(&pump)),
+            }))?;
+            let verdict = &check["preflight"];
+            if verdict["ok"].as_u64().unwrap_or(0) + verdict["clearable"].as_u64().unwrap_or(0) == 1
+                && verdict["conflict"] == 0 && verdict["exists"] == 0
+                && verdict["player_block"] == 0 && verdict["self_block"] == 0
+            {
+                return Ok((pump,outlet));
+            }
+        }
+        Err(supply_err("领地内没有通过实机预检的独立取水点"))
+    }
+
+    fn pick_wells(&self, target: Tile, need: f64, avoid: &TS, fluid: &str, resource: &str, lease: Option<crate::core::BoxI>) -> Result<(Vec<(Entity, Tile, f64)>, f64)> {
+        let data = self.data();
+        let mut ws = self.wells(target, resource)?;
+        if let Some(b) = lease {
+            // Leave a two-tile edge for the selected rotated outlet.
+            ws.retain(|&(x,y,_)| b.contains_tile((x-2,y-2)) && b.contains_tile((x+2,y+2)));
+        }
+        if ws.is_empty() {
+            return Err(supply_err(format!("{} 格内没有能放抽油机的 {} 井（禁区外）", OIL_RING as i64 + 512, resource)));
+        }
+        let tf = (target.0 as f64, target.1 as f64);
+        let max_d = ws.iter().map(|w| dist_f((w.0 as f64, w.1 as f64), tf)).fold(f64::NEG_INFINITY, f64::max);
+        let (clear, nests, demo) = self.hazard_info(target, 256f64.max(max_d));
+        let mut safe: Vec<(i64, i64, f64)> = Vec::new();
+        let mut unsafe_: Vec<(f64, (i64, i64, f64))> = Vec::new();
+        for w in &ws {
+            let (okh, nd) = Self::point_safe(w.0 as f64, w.1 as f64, clear, &nests, &demo, 1.5);
+            if okh {
+                safe.push(*w);
+            } else {
+                unsafe_.push((nd, *w));
+            }
+        }
+        let wd = |w: &(i64, i64, f64)| dist_f((w.0 as f64, w.1 as f64), tf);
+        safe.sort_by(|a, b| wd(a).total_cmp(&wd(b)));
+        unsafe_.sort_by(|a, b| (-a.0).total_cmp(&-b.0).then(wd(&a.1).total_cmp(&wd(&b.1))));
+        let mut taken: HashSet<Tile> = HashSet::new();
+        let mut outs: HashSet<Tile> = HashSet::new();
+        let mut chosen: Vec<(Entity, Tile, f64)> = Vec::new();
+        let mut total = 0.0;
+        let try_batch = |batch: &[(i64, i64, f64)], taken: &mut HashSet<Tile>, outs: &mut HashSet<Tile>, chosen: &mut Vec<(Entity, Tile, f64)>, total: &mut f64| -> Result<()> {
+            if batch.is_empty() || *total >= need - 1e-9 {
+                return Ok(());
+            }
+            let sub = &batch[..batch.len().min(40)];
+            let xs: Vec<i64> = sub.iter().map(|w| w.0).collect();
+            let ys: Vec<i64> = sub.iter().map(|w| w.1).collect();
+            let bx = (xs.iter().min().unwrap() - 6, ys.iter().min().unwrap() - 6, xs.iter().max().unwrap() + 7, ys.iter().max().unwrap() + 7);
+            let g = self.scan_grid_aquilo(bx.0, bx.1, bx.2, bx.3, false)?;
+            let mut bad = g.blocked_tiles(self.c.s_margin(), None);
+            bad.extend(self.sup.forbidden_tiles(bx, true, false, true)?);
+            bad.extend(avoid.iter().copied());
+            for w in sub {
+                let (cx, cy) = (w.0, w.1);
+                let foot: Vec<Tile> = (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (cx + dx, cy + dy))).collect();
+                if foot.iter().any(|t| taken.contains(t) || outs.contains(t) || bad.contains(t)) {
+                    continue;
+                }
+                let mut best: Option<(f64, i64, Tile)> = None;
+                for d in [0, 4, 8, 12] {
+                    let (ox, oy) = rot((1, -2), d);
+                    let o = (cx + ox, cy + oy);
+                    if bad.contains(&o) || taken.contains(&o) || outs.contains(&o) || foot.contains(&o) {
+                        continue;
+                    }
+                    let score = dist_i(o, target);
+                    if best.map(|b| score < b.0).unwrap_or(true) {
+                        best = Some((score, d, o));
+                    }
+                }
+                let Some((_, d, o)) = best else { continue };
+                let y = 2f64.max(WELL_RATE * w.2 / WELL_FULL);
+                chosen.push((make(&data, "pumpjack", cx - 1, cy - 1, d)?.role(&fluid_role(fluid)), o, y));
+                taken.extend(foot);
+                outs.insert(o);
+                *total += y;
+                if *total >= need - 1e-9 {
+                    break;
+                }
+            }
+            Ok(())
+        };
+        try_batch(&safe, &mut taken, &mut outs, &mut chosen, &mut total)?;
+        if lease.is_none() && total < need - 1e-9 && !unsafe_.is_empty() {
+            let b: Vec<(i64, i64, f64)> = unsafe_.iter().map(|x| x.1).collect();
+            try_batch(&b, &mut taken, &mut outs, &mut chosen, &mut total)?;
+        }
+        if chosen.is_empty() {
+            return Err(supply_err(format!("{} 井上放不下抽油机（地形或建筑挡着）", resource)));
+        }
+        Ok((chosen, total))
+    }
+
+    // ---- 近海流体 ----
+
+    fn shores(&self, target: Tile, fluid: &str) -> Result<(Vec<Json>, Vec<Json>)> {
+        // Progressive shore scan (64 -> 128 -> 256) avoids scanning 512x512 tiles in Lua
+        // on ocean worlds like Aquilo where shorelines sit within ~30-60 tiles (prevents
+        // >10s RCON timeouts under CPU contention).
+        let pos = |sh: &Json| (sh["pos"]["x"].as_f64().unwrap_or(0.0), sh["pos"]["y"].as_f64().unwrap_or(0.0));
+        let mut last_shores: Vec<Json> = Vec::new();
+        for radius in [64, 128, 256] {
+            let shores: Vec<Json> = if fluid == WATER {
+                let raw = self.c.bridge().call("scan_water", json!({"center": {"x": target.0, "y": target.1}, "radius": radius, "limit": 40, "surface": self.c.surface()}))?;
+                lua_list(raw.get("shores").unwrap_or(&Value::Null)).to_vec()
+            } else {
+                let raw = self.c.bridge().call("scan_fluid_shores", json!({"center": {"x": target.0, "y": target.1}, "radius": radius, "limit": 40, "fluid": fluid, "surface": self.c.surface()}))?;
+                lua_list(raw.get("shores").unwrap_or(&Value::Null)).iter().filter(|sh| match sh.get("fluid") {
+                    None | Some(Value::Null) => true,
+                    Some(f) => f.as_str() == Some(fluid),
+                }).cloned().collect()
+            };
+            let near: Vec<Json> = shores.iter().filter(|sh| !self.across_bus(target, pos(sh))).cloned().collect();
+            if !near.is_empty() {
+                return Ok((shores, near));
+            }
+            if !shores.is_empty() {
+                last_shores = shores;
+            }
+        }
+        Ok((last_shores, Vec::new()))
+    }
+
+    pub fn pump_sites(&self, target: Tile, fluid: &str) -> Result<Vec<(Entity, Tile)>> {
+        let data = self.data();
+        let (mut shores, mut near) = self.shores(target, fluid)?;
+        if near.is_empty() {
+            let r = self.c.bridge().call("generate_chunks", json!({"center": {"x": target.0, "y": target.1}, "chunks": GEN_CHUNKS, "surface": self.c.surface()}))?;
+            if r.get("missing").filter(|v| truthy(v)).and_then(as_i64).unwrap_or(0) > 0 {
+                let (s2, n2) = self.shores(target, fluid)?;
+                shores = s2;
+                near = n2;
+            }
+        }
+        if shores.is_empty() {
+            return Err(supply_err(format!("附近 256 格内没有 {} 岸线", fluid)));
+        }
+        let far: Vec<Json> = shores.iter().filter(|sh| !near.contains(sh)).cloned().collect();
+        let (_, no_ai) = self.c.zones()?;
+        let (clear, nests, demo) = self.hazard_info(target, 256.0);
+        let has_hazards = !nests.is_empty() || !demo.is_empty();
+        let sp = |sh: &Json| (sh["pos"]["x"].as_f64().unwrap_or(0.0), sh["pos"]["y"].as_f64().unwrap_or(0.0));
+        let maybe_safe = |sh: &Json| -> bool {
+            if !has_hazards {
+                return true;
+            }
+            let (sx, sy) = sp(sh);
+            let in_demo = demo.iter().any(|d| sx + 12.0 >= d.0 - 16.0 && sx - 12.0 <= d.2 + 16.0 && sy + 12.0 >= d.1 - 16.0 && sy - 12.0 <= d.3 + 16.0);
+            if in_demo && demo.iter().any(|d| sx - 12.0 >= d.0 - 16.0 && sx + 12.0 <= d.2 + 16.0 && sy - 12.0 >= d.1 - 16.0 && sy + 12.0 <= d.3 + 16.0) {
+                return false;
+            }
+            let nd = nests.iter().map(|&(nx, ny)| (sx - nx).hypot(sy - ny)).fold(f64::INFINITY, f64::min);
+            nd >= clear - 14.0
+        };
+        let scan_group = |group: &[Json], require_safe: Option<bool>| -> Result<Vec<(Entity, Tile)>> {
+            let mut sites: Vec<((f64, f64), Entity, Tile)> = Vec::new();
+            let mut picked: Vec<Tile> = Vec::new();
+            for sh in group {
+                let (fx, fy) = sp(sh);
+                let (sx, sy) = (fx.floor() as i64, fy.floor() as i64);
+                if picked.iter().any(|q| dist_i((sx, sy), *q) < 12.0) {
+                    continue;
+                }
+                if picked.len() >= 6 {
+                    break;
+                }
+                picked.push((sx, sy));
+                let g = self.scan_grid_aquilo(sx - 12, sy - 12, sx + 13, sy + 13, false)?;
+                let forb = self.sup.forbidden_tiles((sx - 12, sy - 12, sx + 13, sy + 13), true, false, true)?;
+                for dy in -11..12 {
+                    for dx in -11..12 {
+                        let p = (sx + dx, sy + dy);
+                        if !is_free_ch(g.at(p)) || forb.contains(&p) || is_tile_in_boxes(p, &no_ai) {
+                            continue;
+                        }
+                        let (is_safe, nd) = Self::point_safe(p.0 as f64, p.1 as f64, clear, &nests, &demo, 1.0);
+                        if require_safe == Some(true) && !is_safe {
+                            continue;
+                        }
+                        if require_safe == Some(false) && is_safe {
+                            continue;
+                        }
+                        for d in [0, 4, 8, 12] {
+                            let o = add(p, opposite(d), 1);
+                            if LogisticsContext::pump_ok(&g, p, d) && is_free_ch(g.at(o)) && !forb.contains(&o) {
+                                let key = if is_safe { (0.0, dist_i(o, target)) } else { (-nd, dist_i(o, target)) };
+                                sites.push((key, make(&data, "offshore-pump", p.0, p.1, d)?.role(&fluid_role(fluid)), o));
+                            }
+                        }
+                    }
+                }
+            }
+            sites.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let mut out = Vec::new();
+            let mut used: Vec<Tile> = Vec::new();
+            for (_, e, o) in sites {
+                if used.iter().any(|u| dist_i(o, *u) < 16.0) {
+                    continue;
+                }
+                used.push(o);
+                out.push((e, o));
+                if out.len() >= WATER_TRIES {
+                    break;
+                }
+            }
+            Ok(out)
+        };
+        let near_safe: Vec<Json> = near.iter().filter(|s| maybe_safe(s)).cloned().collect();
+        let safe_near = scan_group(&near_safe, Some(true))?;
+        if !safe_near.is_empty() {
+            return Ok(safe_near);
+        }
+        let far_safe: Vec<Json> = far.iter().filter(|s| maybe_safe(s)).cloned().collect();
+        let mut out = scan_group(&far_safe, Some(true))?;
+        if has_hazards {
+            out.extend(scan_group(&near, Some(false))?);
+            out.extend(scan_group(&far, Some(false))?);
+        }
+        if out.is_empty() {
+            return Err(supply_err("岸边没有能放抽水机的位置"));
+        }
+        Ok(out)
+    }
+
+    /// a、b 是不是在当前固定边界总线领地的南北两侧。
+    fn across_bus(&self, a: Tile, b: (f64, f64)) -> bool {
+        let Some(snap) = self.c.snapshot() else { return false };
+        let Some(lease) = snap.spatial.districts.get(&self.c.active_district_id()) else { return false };
+        if lease.kind != "bus" {
+            return false;
+        }
+        let bx = lease.bounds;
+        let st = self.c.bus_state(None);
+        let south = st.as_ref().map(|s| s.geom().slot_y()).unwrap_or(bx.y1) as f64;
+        let north = st.as_ref().map(|s| s.geom().north_edge(s.rows())).unwrap_or(bx.y0) as f64;
+        let (x0, x1) = ((bx.x0 - 12) as f64, (bx.x1 + 12) as f64);
+        let side = |y: f64| if y < north { -1 } else if y >= south { 1 } else { 0 };
+        side(a.1 as f64) * side(b.1) < 0 && x0 <= b.0 && b.0 <= x1
+    }
+
+    pub fn route_leg(&self, fluid: &str, start: Tile, goals: &HashSet<Tile>, world: &[Entity], planned: &[Entity], avoid: &TS, first: Option<i64>) -> Result<Vec<Entity>> {
+        self.route(fluid, start, goals, world, planned, avoid, first)
+    }
+
+    // ---- 主流程 ----
+
+    fn tee_goals(&self, root: &SupplyRec, target: Tile, extra: &[Entity]) -> HashSet<Tile> {
+        let ents: Vec<&Entity> = self.sup.recs.values().filter(|r| r.fluid.as_ref().map(|f| f.root == root.id).unwrap_or(false)).flat_map(|r| r.entities.iter()).chain(extra.iter()).collect();
+        let mut pipes: Vec<Tile> = ents.iter().filter(|e| e.name == PIPE).map(|e| e.tile()).collect();
+        pipes.sort_by(|a, b| dist_i(*a, target).total_cmp(&dist_i(*b, target)));
+        let first: HashSet<Tile> = pipes.iter().take(TEE_GOALS).copied().collect();
+        let mut out = neighbours(&first);
+        if let Some(f) = &root.fluid {
+            out.extend(f.tee.iter().copied());
+        }
+        let all: HashSet<Tile> = pipes.into_iter().collect();
+        out.retain(|t| !all.contains(t));
+        out
+    }
+
+    /// 生产方模块建好后登记它的出口管网：cap 是设计产率，消耗方的分接支线从 at 接入。
+    pub fn register_producer(&mut self, rid: &str, fluid: &str, at: Tile, cap: f64) -> Result<()> {
+        if self.sup.recs.contains_key(rid) {
+            return Ok(());
+        }
+        self.sup.recs.insert(
+            rid.into(),
+            SupplyRec { id: rid.into(), items: vec![fluid.into()], target: at, d: 0, entities: vec![], job: None, mines: vec![], feeds: IndexMap::new(), fluid: Some(FluidNet { fluid: fluid.into(), cap, load: 0.0, root: rid.into(), tee: vec![at] }) },
+        );
+        self.sup.save()
+    }
+
+    fn ring(pj: &Entity) -> Vec<Tile> {
+        let own: HashSet<Tile> = pj.tiles().collect();
+        let mut out: Vec<Tile> = Vec::new();
+        for t in pj.tiles() {
+            for off in &RING[..4] {
+                let q = (t.0 + off.0, t.1 + off.1);
+                if !own.contains(&q) && !out.contains(&q) {
+                    out.push(q);
+                }
+            }
+        }
+        out
+    }
+
+    fn plan(&self, fluid: &str, target: Tile, rate: f64, reserve: f64, anchors: &[Tile], pole: &str, world: &[Entity], avoid: &TS, allow_expand: bool) -> Result<(Vec<Entity>, PlanInfo)> {
+        let data = self.data();
+        let mut errs: Vec<String> = Vec::new();
+        let vent = self.vent_resource(fluid);
+        let mut nets = self.nets(fluid);
+        nets.sort_by(|a, b| dist_i(a.target, target).total_cmp(&dist_i(b.target, target)));
+        for root in &nets {
+            let net = root.fluid.clone().unwrap();
+            let mut extra: Vec<Entity> = Vec::new();
+            let mut added = 0.0;
+            if allow_expand && net.cap - net.load < rate * (1.0 - CAP_SLACK) - CAP_SLACK {
+                if vent.is_none() || !root.entities.iter().any(|e| e.name == "pumpjack") {
+                    errs.push(format!("{} 余量 {:.3}/s 不够（要 {:.3}/s）", root.id, net.cap - net.load, rate));
+                    continue;
+                }
+                let need = (rate + reserve - (net.cap - net.load)) * MARGIN;
+                match self.more_pumpjacks(root, need, world, avoid, pole, fluid, vent.as_deref().unwrap()) {
+                    Ok((e, a)) => {
+                        extra = e;
+                        added = a;
+                    }
+                    Err(ex) if is_supply_err(&ex) => {
+                        errs.push(format!("{} 余量 {:.1}/s 不够，补抽油机失败：{}", root.id, net.cap - net.load, ex));
+                        continue;
+                    }
+                    Err(ex) => return Err(ex),
+                }
+                if net.cap + added - net.load < rate * (1.0 - CAP_SLACK) - CAP_SLACK {
+                    errs.push(format!("{} 补了 {:.1}/s 仍不够", root.id, added));
+                    continue;
+                }
+            }
+            for first in TEE_FIRSTS {
+                let goals = self.tee_goals(root, target, &extra);
+                // An existing fluid segment can take a passive branch when
+                // the resulting extent fits. Avoid creating an unnecessary
+                // electric pump in a dense or reserved part of the bus.
+                let cand = match self.route_leg(fluid, target, &goals, world, &extra, avoid, first) {
+                    Ok(c) => c,
+                    Err(ex) if is_supply_err(&ex) => {
+                        errs.push(ex.to_string());
+                        continue;
+                    }
+                    Err(ex) => return Err(ex),
+                };
+                let mut ec = extra.clone();
+                ec.extend(cand.iter().cloned());
+                let long = self.extent_issues(world, &ec);
+                if let Some(l) = long.first() {
+                    errs.push(format!("接 {}：{}", root.id, l));
+                    continue;
+                }
+                let mut taken = tiles_of(world);
+                taken.extend(tiles_of(&ec));
+                let pp = match self.pump_poles(&cand, anchors, pole, &mut taken, avoid) {
+                    Ok(poles) => poles,
+                    Err(error) if is_supply_err(&error) => {
+                        errs.push(format!("接 {}：{}", root.id, error));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let mut info = PlanInfo {
+                    source: "tee".into(),
+                    root: Some(root.id.clone()),
+                    path: cand.clone(),
+                    poles: (pp.len() + extra.iter().filter(|e| e.name == pole).count()) as i64,
+                    ..Default::default()
+                };
+                if added != 0.0 {
+                    info.added_cap = Some(added);
+                    info.pumpjacks = Some(extra.iter().filter(|e| e.name == "pumpjack").count() as i64);
+                }
+                extra.extend(cand);
+                extra.extend(pp);
+                return Ok((extra, info));
+            }
+        }
+        if let Some(vr) = &vent {
+            let (pjs, total) = self.pick_pumpjacks(target, (rate + reserve) * MARGIN, avoid, fluid, vr)?;
+            let mut planned: Vec<Entity> = pjs.iter().map(|p| p.0.clone()).collect();
+            let g0: HashSet<Tile> = [pjs[0].1].into_iter().collect();
+            let main = self.route_leg(fluid, target, &g0, world, &planned, avoid, Some(FIRST_CRUDE))?;
+            planned.extend(main.iter().cloned());
+            let mut branches: Vec<Vec<Entity>> = Vec::new();
+            for (_pj, o, _) in pjs.iter().skip(1) {
+                let pipe_tiles: HashSet<Tile> = planned.iter().filter(|e| e.name == PIPE).map(|e| e.tile()).collect();
+                let all_t: HashSet<Tile> = planned.iter().map(|e| e.tile()).collect();
+                let goals: HashSet<Tile> = neighbours(&pipe_tiles).into_iter().filter(|t| !all_t.contains(t)).collect();
+                let br = self.route(fluid, *o, &goals, world, &planned, avoid, None)?;
+                planned.extend(br.iter().cloned());
+                branches.push(br);
+            }
+            let all: Vec<Entity> = world.iter().chain(planned.iter()).cloned().collect();
+            let mut taken = tiles_of(&all);
+            taken.extend(avoid.iter().copied());
+            let mut pj_poles: Vec<Entity> = Vec::new();
+            for (pj, _, _) in &pjs {
+                let Some(spot) = Self::ring(pj).into_iter().find(|t| !taken.contains(t) && !avoid.contains(t)) else {
+                    return Err(supply_err(format!("抽油机 {} 旁边放不下电线杆", tile_repr(pj.tile()))));
+                };
+                pj_poles.push(make(&data, pole, spot.0, spot.1, N)?.role("power"));
+                taken.insert(spot);
+            }
+            planned.extend(pj_poles.iter().cloned());
+            let mut rev = main.clone();
+            rev.reverse();
+            let pole_fill = {
+                let pts: Vec<Tile> = rev.iter().chain(branches.iter().flatten()).map(Entity::tile)
+                    .chain(pj_poles.iter().map(Entity::tile))
+                    .chain(anchors.iter().copied())
+                    .collect();
+                if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (
+                    pts.iter().map(|t| t.0).min(),
+                    pts.iter().map(|t| t.0).max(),
+                    pts.iter().map(|t| t.1).min(),
+                    pts.iter().map(|t| t.1).max(),
+                ) {
+                    self.aquilo_fillable_in_box((x0 - 16, y0 - 16, x1 + 17, y1 + 17), true)?
+                } else {
+                    None
+                }
+            };
+            let keepout = if self.aquilo_overlay_flags().0 {
+                aquilo_pole_keepout(&all)
+            } else {
+                TS::default()
+            };
+            let mut pole_taken = taken.clone();
+            pole_taken.extend(keepout.iter().copied());
+            let mut poles = match self.sup.poles_along_on_fill(&densify(&rev), &[pj_poles[0].tile()], anchors, pole, &pole_taken, pole_fill.as_ref()) {
+                Ok(ps) => ps,
+                Err(e) if is_supply_err(&e) && !keepout.is_empty() => {
+                    self.sup.poles_along_on_fill(&densify(&rev), &[pj_poles[0].tile()], anchors, pole, &taken, pole_fill.as_ref())?
+                }
+                Err(e) => return Err(e),
+            };
+            taken.extend(poles.iter().map(|e| e.tile()));
+            pole_taken.extend(poles.iter().map(|e| e.tile()));
+            for (k, br) in branches.iter().enumerate() {
+                let mut near: Vec<Tile> = anchors.to_vec();
+                near.extend(poles.iter().chain(pj_poles[..k + 1].iter()).map(|e| e.tile()));
+                let ps = match self.sup.poles_along_on_fill(&densify(br), &[pj_poles[k + 1].tile()], &near, pole, &pole_taken, pole_fill.as_ref()) {
+                    Ok(ps) => ps,
+                    Err(e) if is_supply_err(&e) && !keepout.is_empty() => {
+                        self.sup.poles_along_on_fill(&densify(br), &[pj_poles[k + 1].tile()], &near, pole, &taken, pole_fill.as_ref())?
+                    }
+                    Err(e) => return Err(e),
+                };
+                taken.extend(ps.iter().map(|e| e.tile()));
+                pole_taken.extend(ps.iter().map(|e| e.tile()));
+                poles.extend(ps);
+            }
+            let mut anc: Vec<Tile> = anchors.to_vec();
+            anc.extend(poles.iter().chain(pj_poles.iter()).map(|e| e.tile()));
+            let pp = self.pump_poles_on_fill(&main, &anc, pole, &mut taken, avoid, pole_fill.as_ref())?;
+            let n_poles = (poles.len() + pj_poles.len() + pp.len()) as i64;
+            planned.extend(poles);
+            planned.extend(pp);
+            let info = PlanInfo {
+                source: if fluid == CRUDE { "oil".into() } else { format!("vent:{}", fluid) },
+                cap: Some(total),
+                pumpjacks: Some(pjs.len() as i64),
+                path: main,
+                poles: n_poles,
+                ..Default::default()
+            };
+            return Ok((planned, info));
+        }
+        if self.is_offshore_fluid(fluid) {
+            let mut last = String::new();
+            for (pump, o) in self.pump_sites(target, fluid)? {
+                let goals: HashSet<Tile> = [o].into_iter().collect();
+                for first in [None, Some(FIRST_WATER)] {
+                    let res: Result<(Vec<Entity>, Vec<Entity>)> = (|| {
+                        let path = self.route_leg(fluid, target, &goals, world, std::slice::from_ref(&pump), avoid, first)?;
+                        let mut combined = vec![pump.clone()];
+                        combined.extend(path.iter().cloned());
+                        if let Some(issue) = self.extent_issues(world, &combined).into_iter().next() {
+                            return Err(supply_err(issue));
+                        }
+                        let mut taken = tiles_of(world);
+                        taken.extend(tiles_of(&combined));
+                        let pp = self.pump_poles(&path, anchors, pole, &mut taken, avoid)?;
+                        Ok((path, pp))
+                    })();
+                    match res {
+                        Ok((path, pp)) => {
+                            let mut out = vec![pump];
+                            out.extend(path.iter().cloned());
+                            let np = pp.len() as i64;
+                            out.extend(pp);
+                            return Ok((out, PlanInfo { source: if fluid == WATER { "water".into() } else { format!("offshore:{}", fluid) }, cap: Some(PUMP_WATER), path, poles: np, ..Default::default() }));
+                        }
+                        Err(ex) if is_supply_err(&ex) => last = ex.to_string(),
+                        Err(ex) => return Err(ex),
+                    }
+                }
+            }
+            let tail = if errs.is_empty() { String::new() } else { format!("；{}", errs.join("；")) };
+            return Err(supply_err(format!("几处 {} 岸边都铺不过来：{}{}", fluid, last, tail)));
+        }
+        Err(supply_err(format!("{} 没有能分接的管网（{}）：先建对应流体生产模块", fluid, if errs.is_empty() { "还没有建它的生产方".to_string() } else { errs.join("；") })))
+    }
+
+    /// 流体根网余量不够：在它的抽油机附近的井再放抽油机，各拉支线接回这张网。
+    fn more_pumpjacks(&self, root: &SupplyRec, need: f64, world: &[Entity], avoid: &TS, pole: &str, fluid: &str, resource: &str) -> Result<(Vec<Entity>, f64)> {
+        let data = self.data();
+        let fam: Vec<&SupplyRec> = self.sup.recs.values().filter(|r| r.fluid.as_ref().map(|f| f.root == root.id).unwrap_or(false)).collect();
+        let pjs: Vec<&Entity> = fam.iter().flat_map(|r| r.entities.iter()).filter(|e| e.name == "pumpjack").collect();
+        let cx = pjs.iter().map(|e| e.x as f64).sum::<f64>() / pjs.len() as f64 + 1.0;
+        let cy = pjs.iter().map(|e| e.y as f64).sum::<f64>() / pjs.len() as f64 + 1.0;
+        let mut av = avoid.clone();
+        av.extend(tiles_of(world));
+        let (chosen, total) = self.pick_pumpjacks((py_round0(cx), py_round0(cy)), need, &av, fluid, resource)?;
+        let mut planned: Vec<Entity> = Vec::new();
+        let mut branches: Vec<Vec<Entity>> = Vec::new();
+        for (pj, o, _) in &chosen {
+            planned.push(pj.clone());
+            let goals = self.tee_goals(root, *o, &planned);
+            let br = self.route(fluid, *o, &goals, world, &planned, avoid, None)?;
+            planned.extend(br.iter().cloned());
+            branches.push(br);
+        }
+        let all: Vec<Entity> = world.iter().chain(planned.iter()).cloned().collect();
+        let mut taken = tiles_of(&all);
+        taken.extend(avoid.iter().copied());
+        let mut near: Vec<Tile> = fam.iter().flat_map(|r| r.entities.iter()).filter(|e| data.poles.contains_key(&e.name)).map(|e| e.tile()).collect();
+        let mut poles: Vec<Entity> = Vec::new();
+        for ((pj, _, _), br) in chosen.iter().zip(branches.iter()) {
+            let Some(spot) = Self::ring(pj).into_iter().find(|t| !taken.contains(t) && !avoid.contains(t)) else {
+                return Err(supply_err(format!("抽油机 {} 旁边放不下电线杆", tile_repr(pj.tile()))));
+            };
+            let pe = make(&data, pole, spot.0, spot.1, N)?.role("power");
+            taken.insert(spot);
+            let pts: Vec<Tile> = br.iter().map(Entity::tile).chain(near.iter().copied()).chain([spot]).collect();
+            let pole_fill = if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (
+                pts.iter().map(|t| t.0).min(),
+                pts.iter().map(|t| t.0).max(),
+                pts.iter().map(|t| t.1).min(),
+                pts.iter().map(|t| t.1).max(),
+            ) {
+                self.aquilo_fillable_in_box((x0 - 16, y0 - 16, x1 + 17, y1 + 17), true)?
+            } else {
+                None
+            };
+            let keepout = if self.aquilo_overlay_flags().0 {
+                aquilo_pole_keepout(&all)
+            } else {
+                TS::default()
+            };
+            let mut pole_taken = taken.clone();
+            pole_taken.extend(keepout.iter().copied());
+            let ps = match self.sup.poles_along_on_fill(&densify(br), &[spot], &near, pole, &pole_taken, pole_fill.as_ref()) {
+                Ok(ps) => ps,
+                Err(e) if is_supply_err(&e) && !keepout.is_empty() => {
+                    self.sup.poles_along_on_fill(&densify(br), &[spot], &near, pole, &taken, pole_fill.as_ref())?
+                }
+                Err(e) => return Err(e),
+            };
+            taken.extend(ps.iter().map(|e| e.tile()));
+            near.push(spot);
+            near.extend(ps.iter().map(|e| e.tile()));
+            poles.push(pe);
+            poles.extend(ps);
+        }
+        planned.extend(poles);
+        Ok((planned, total))
+    }
+
+    /// 管线上每台泵旁边一根杆子，再沿管线往产线方向放杆子直到接上已有的杆子。
+    pub fn pump_poles(&self, path: &[Entity], anchors: &[Tile], pole: &str, taken: &mut TS, avoid: &TS) -> Result<Vec<Entity>> {
+        self.pump_poles_on_fill(path, anchors, pole, taken, avoid, None)
+    }
+
+    pub(crate) fn pump_poles_on_fill(
+        &self, path: &[Entity], anchors: &[Tile], pole: &str, taken: &mut TS,
+        avoid: &TS, fillable: Option<&TS>,
+    ) -> Result<Vec<Entity>> {
+        let data = self.data();
+        let mut out = Vec::new();
+        let mut near: Vec<Tile> = anchors.to_vec();
+        let auto_fill = if fillable.is_none() && self.aquilo_overlay_flags().0 && path.iter().any(|p| p.name == PUMP) {
+            let pts: Vec<Tile> = path.iter().map(Entity::tile).chain(anchors.iter().copied()).collect();
+            if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (
+                pts.iter().map(|t| t.0).min(),
+                pts.iter().map(|t| t.0).max(),
+                pts.iter().map(|t| t.1).min(),
+                pts.iter().map(|t| t.1).max(),
+            ) {
+                self.aquilo_fillable_in_box((x0 - 16, y0 - 16, x1 + 17, y1 + 17), true)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let eff_fill = fillable.or(auto_fill.as_ref());
+        for (i, p) in path.iter().enumerate() {
+            if p.name != PUMP {
+                continue;
+            }
+            let mut dp = densify(&path[..i + 1]);
+            dp.reverse();
+            let box_ = self.scan_grid_aquilo(p.x - 1, p.y - 1, p.x + p.w + 1, p.y + p.h + 1, true)?;
+            let blocked = box_.blocked_tiles(self.c.s_margin(), eff_fill);
+            let mut candidates: Vec<_> = Self::ring(p).into_iter()
+                .filter(|t| !taken.contains(t) && !avoid.contains(t) && !blocked.contains(t))
+                .collect();
+            if let Some(fill) = eff_fill {
+                candidates.sort_by_key(|tile| fill.contains(tile));
+            }
+            let mut reason = format!("泵 {} 旁边放不下电线杆", tile_repr(p.tile()));
+            let mut choice = None;
+            for spot in candidates {
+                let mut pole_taken = taken.clone();
+                pole_taken.extend(avoid.iter().copied());
+                pole_taken.insert(spot);
+                let result = self.sup.poles_along_on_fill(&dp, &[spot], &near, pole, &pole_taken, eff_fill);
+                match result {
+                    Ok(extensions) => { choice = Some((spot, extensions)); break; }
+                    Err(error) if is_supply_err(&error) => reason = error.to_string(),
+                    Err(error) => return Err(error),
+                }
+            }
+            let (spot, extensions) = choice.ok_or_else(|| supply_err(reason))?;
+            out.push(make(&data, pole, spot.0, spot.1, N)?.role("power"));
+            taken.insert(spot);
+            taken.extend(extensions.iter().map(|e| e.tile()));
+            near.push(spot);
+            near.extend(extensions.iter().map(|e| e.tile()));
+            out.extend(extensions);
+        }
+        Ok(out)
+    }
+
+    pub fn supply(&mut self, sid: &str, fluid: &str, target: Tile, rate: f64, anchors: &[Tile], mode: &str, pole: &str, reserve: f64, attempts: usize, extra_world: &[Entity], allow_expand: bool) -> Result<Json> {
+        if let Some(record) = self.sup.recs.get(sid) {
+            return Ok(json!({"ok": true, "id": sid, "job":record.job, "skipped": "已建过"}));
+        }
+        let mut avoid = TS::default();
+        let mut last = String::new();
+        for attempt in 0..attempts {
+            let mut world = self.world_entities();
+            world.extend(extra_world.iter().cloned());
+            let (planned, info) = match self.plan(fluid, target, rate, reserve, anchors, pole, &world, &avoid, allow_expand) {
+                Ok(v) => v,
+                Err(ex) if is_supply_err(&ex) => return Ok(json!({"ok": false, "id": sid, "reason": ex.to_string(), "attempt": attempt + 1})),
+                Err(ex) => return Err(ex),
+            };
+            let before: HashSet<(String, Option<Tile>)> = self.check_fluid_net(&world, true).issues.iter().map(|i| (i.kind.clone(), i.at)).collect();
+            let all: Vec<Entity> = world.iter().chain(planned.iter()).cloned().collect();
+            let after = self.check_fluid_net(&all, true);
+            let new: Vec<String> = after.issues.iter().filter(|i| !before.contains(&(i.kind.clone(), i.at))).map(|i| i.detail.clone()).collect();
+            if !new.is_empty() {
+                let l: Vec<String> = new.iter().take(3).map(|s| py_str_repr(s)).collect();
+                return Ok(json!({"ok": false, "id": sid, "reason": format!("管线流体检查不过：[{}]", l.join(", "))}));
+            }
+            let specs = self.c.to_specs(&planned);
+            let mut pre = self.c.bridge().call("check_placement", json!({"entities": specs, "mode": mode, "surface": self.c.surface()}))?;
+            let mut conflicts: Vec<Json> = lua_list(pre.get("conflicts").unwrap_or(&Value::Null)).to_vec();
+            let mut pf = pre.get("preflight").and_then(|p| p.get("conflict")).and_then(as_i64).unwrap_or(0);
+            if (!conflicts.is_empty() || pf != 0)
+                && self.ensure_aquilo_ground(&planned, mode, &format!("fluid:{sid}"), &conflicts, pf, &pre)?
+            {
+                pre = self.c.bridge().call("check_placement", json!({"entities": specs, "mode": mode, "surface": self.c.surface()}))?;
+                conflicts = lua_list(pre.get("conflicts").unwrap_or(&Value::Null)).to_vec();
+                pf = pre.get("preflight").and_then(|p| p.get("conflict")).and_then(as_i64).unwrap_or(0);
+            }
+            if conflicts.is_empty() && pf == 0 {
+                let sub = self.c.bridge().call("build", json!({"entities": specs, "mode": mode, "label": format!("fluid:{}", sid), "atomic": true, "surface": self.c.surface()}))?;
+                if !sub.get("accepted").map(truthy).unwrap_or(false) {
+                    return Ok(json!({"ok": false, "id": sid, "reason": format!("游戏拒绝施工：{}", sub.get("reason").map(py_repr).unwrap_or_else(|| "None".into()))}));
+                }
+                let cap = host_capability(&self.c, Some(mode), None);
+                let job = sub.get("job").and_then(as_i64);
+                if !cap.requires_walkable_corridor {
+                    if let Some(j) = job {
+                        self.c.wait_job(j, 30.0)?;
+                    }
+                }
+                let net = if info.source == "tee" {
+                    let rid = info.root.clone().unwrap();
+                    let root = self.sup.recs.get_mut(&rid).unwrap();
+                    let f = root.fluid.as_mut().unwrap();
+                    f.load += rate;
+                    f.cap += info.added_cap.unwrap_or(0.0);
+                    FluidNet { fluid: fluid.into(), cap: 0.0, load: rate, root: rid, tee: vec![] }
+                } else {
+                    FluidNet { fluid: fluid.into(), cap: info.cap.unwrap_or(0.0), load: rate, root: sid.into(), tee: vec![] }
+                };
+                self.sup.recs.insert(sid.into(), SupplyRec { id: sid.into(), items: vec![fluid.into()], target, d: 0, entities: planned.clone(), job, mines: vec![], feeds: IndexMap::new(), fluid: Some(net) });
+                let cor_ents: Vec<Entity> = planned.iter().filter(|e| e.name == PIPE || e.name == PTG || e.name == PUMP).cloned().collect();
+                let mut recs = Map::new();
+                for (k, v) in &self.sup.recs {
+                    recs.insert(k.clone(), serde_json::to_value(v).unwrap_or(Value::Null));
+                }
+                let mut ddu = IndexMap::new();
+                ddu.insert(self.sup.store_key(), Value::Object(recs));
+                self.c.commit_logistics_artifacts(CommitArgs {
+                    description: format!("fluid_supply:{}", sid),
+                    corridor_id: Some(format!("cor:pipe:{}", sid)),
+                    corridor_kind: Some("pipe_trunk".into()),
+                    corridor_entities: cor_ents,
+                    port_kind: Some("fluid".into()),
+                    port_resources: vec![fluid.into()],
+                    port_target: Some(target),
+                    connector_id: format!("cor:pipe:{}", sid),
+                    built_entities: planned.clone(),
+                    module_id: sid.into(),
+                    district_data_updates: ddu,
+                    ..Default::default()
+                })?;
+                let path = &info.path;
+                let cnt = |n: &str, v: &[Entity]| v.iter().filter(|e| e.name == n).count();
+                let mut res = json!({
+                    "ok": true, "id": sid, "job": sub.get("job").cloned().unwrap_or(Value::Null), "source": info.source,
+                    "entities": planned.len(), "pipes": cnt(PIPE, path), "ptg": cnt(PTG, path), "pumps": cnt(PUMP, &planned),
+                    "power_kw": PUMPJACK_KW * cnt("pumpjack", &planned) as f64 + PUMP_KW * cnt(PUMP, &planned) as f64,
+                    "missing": sub.get("missing").filter(|v| truthy(v)).cloned().unwrap_or(Value::Null),
+                });
+                if let Some(r) = &info.root {
+                    res["root"] = json!(r);
+                }
+                if let Some(c) = info.cap {
+                    res["cap"] = json!(py_round(c, 2));
+                }
+                if let Some(p) = info.pumpjacks {
+                    res["pumpjacks"] = json!(p);
+                }
+                res["poles"] = json!(info.poles);
+                if let Some(a) = info.added_cap {
+                    res["added_cap"] = json!(py_round(a, 2));
+                }
+                return Ok(res);
+            }
+            for cf in &conflicts {
+                if let (Some(fx), Some(fy)) = (cf.get("x").and_then(as_f64), cf.get("y").and_then(as_f64)) {
+                    let (cx, cy) = (fx.floor() as i64, fy.floor() as i64);
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            avoid.insert((cx + dx, cy + dy));
+                        }
+                    }
+                }
+            }
+            let parts: Vec<String> = conflicts
+                .iter()
+                .take(3)
+                .map(|c| {
+                    let what = c.get("what").filter(|v| truthy(v)).or(c.get("name")).cloned().unwrap_or(Value::Null);
+                    py_tuple_repr(&[what, c.get("x").cloned().unwrap_or(Value::Null), c.get("y").cloned().unwrap_or(Value::Null), c.get("reason").cloned().unwrap_or(Value::Null)])
+                })
+                .collect();
+            last = format!("冲突 {} 处，例 [{}]", conflicts.len(), parts.join(", "));
+        }
+        Ok(json!({"ok": false, "id": sid, "reason": format!("连续 {} 次预检都有冲突：{}", attempts, last)}))
+    }
+
+    /// 将额外产口（如低温科技包回流的 fluoroketone-hot）并入已建成的同种流体根管网，并累加其可用产能与负载。
+    pub fn attach_producer(
+        &mut self,
+        sid: &str,
+        root_id: &str,
+        fluid: &str,
+        producer_at: Tile,
+        added_cap: f64,
+        extra_load: f64,
+        anchors: &[Tile],
+        mode: &str,
+        pole: &str,
+        attempts: usize,
+        extra_world: &[Entity],
+    ) -> Result<Json> {
+        if let Some(record) = self.sup.recs.get(sid) {
+            return Ok(json!({"ok": true, "id": sid, "job": record.job, "skipped": "已建过"}));
+        }
+        let Some(root) = self.sup.recs.get(root_id).cloned() else {
+            return Ok(json!({"ok": false, "id": sid, "reason": format!("找不到可并入的流体根网 {root_id}")}));
+        };
+        let mut avoid = TS::default();
+        let mut last = String::new();
+        for attempt in 0..attempts {
+            let mut world = self.world_entities();
+            world.extend(extra_world.iter().cloned());
+            let goals = self.tee_goals(&root, producer_at, &[]);
+            if goals.is_empty() {
+                return Ok(json!({"ok": false, "id": sid, "reason": format!("{root_id} 没有可并入的管段")}));
+            }
+            let path = match self.route_leg(fluid, producer_at, &goals, &world, &[], &avoid, None) {
+                Ok(p) => p,
+                Err(ex) if is_supply_err(&ex) => {
+                    return Ok(json!({"ok": false, "id": sid, "reason": ex.to_string(), "attempt": attempt + 1}));
+                }
+                Err(ex) => return Err(ex),
+            };
+            let mut taken = tiles_of(&world);
+            taken.extend(tiles_of(&path));
+            let pp = match self.pump_poles(&path, anchors, pole, &mut taken, &avoid) {
+                Ok(poles) => poles,
+                Err(ex) if is_supply_err(&ex) => {
+                    return Ok(json!({"ok": false, "id": sid, "reason": ex.to_string(), "attempt": attempt + 1}));
+                }
+                Err(ex) => return Err(ex),
+            };
+            let mut planned = path.clone();
+            planned.extend(pp);
+            let before: HashSet<(String, Option<Tile>)> = self.check_fluid_net(&world, true).issues.iter().map(|i| (i.kind.clone(), i.at)).collect();
+            let all: Vec<Entity> = world.iter().chain(planned.iter()).cloned().collect();
+            let after = self.check_fluid_net(&all, true);
+            let new: Vec<String> = after.issues.iter().filter(|i| !before.contains(&(i.kind.clone(), i.at))).map(|i| i.detail.clone()).collect();
+            if !new.is_empty() {
+                let l: Vec<String> = new.iter().take(3).map(|s| py_str_repr(s)).collect();
+                return Ok(json!({"ok": false, "id": sid, "reason": format!("回流支线流体检查不过：[{}]", l.join(", "))}));
+            }
+            let specs = self.c.to_specs(&planned);
+            let mut pre = self.c.bridge().call("check_placement", json!({"entities": specs, "mode": mode, "surface": self.c.surface()}))?;
+            let mut conflicts: Vec<Json> = lua_list(pre.get("conflicts").unwrap_or(&Value::Null)).to_vec();
+            let mut pf = pre.get("preflight").and_then(|p| p.get("conflict")).and_then(as_i64).unwrap_or(0);
+            if (!conflicts.is_empty() || pf != 0)
+                && self.ensure_aquilo_ground(&planned, mode, &format!("fluid:{sid}"), &conflicts, pf, &pre)?
+            {
+                pre = self.c.bridge().call("check_placement", json!({"entities": specs, "mode": mode, "surface": self.c.surface()}))?;
+                conflicts = lua_list(pre.get("conflicts").unwrap_or(&Value::Null)).to_vec();
+                pf = pre.get("preflight").and_then(|p| p.get("conflict")).and_then(as_i64).unwrap_or(0);
+            }
+            if conflicts.is_empty() && pf == 0 {
+                let sub = self.c.bridge().call("build", json!({"entities": specs, "mode": mode, "label": format!("fluid:{}", sid), "atomic": true, "surface": self.c.surface()}))?;
+                if !sub.get("accepted").map(truthy).unwrap_or(false) {
+                    return Ok(json!({"ok": false, "id": sid, "reason": format!("游戏拒绝施工：{}", sub.get("reason").map(py_repr).unwrap_or_else(|| "None".into()))}));
+                }
+                let cap = host_capability(&self.c, Some(mode), None);
+                let job = sub.get("job").and_then(as_i64);
+                if !cap.requires_walkable_corridor {
+                    if let Some(j) = job {
+                        self.c.wait_job(j, 30.0)?;
+                    }
+                }
+                if let Some(root_mut) = self.sup.recs.get_mut(root_id).and_then(|r| r.fluid.as_mut()) {
+                    root_mut.cap += added_cap;
+                    root_mut.load += extra_load;
+                    if !root_mut.tee.contains(&producer_at) {
+                        root_mut.tee.push(producer_at);
+                    }
+                }
+                let net = FluidNet { fluid: fluid.into(), cap: 0.0, load: extra_load, root: root_id.into(), tee: vec![producer_at] };
+                self.sup.recs.insert(sid.into(), SupplyRec { id: sid.into(), items: vec![fluid.into()], target: producer_at, d: 0, entities: planned.clone(), job, mines: vec![], feeds: IndexMap::new(), fluid: Some(net) });
+                let cor_ents: Vec<Entity> = planned.iter().filter(|e| e.name == PIPE || e.name == PTG || e.name == PUMP).cloned().collect();
+                let mut recs = Map::new();
+                for (k, v) in &self.sup.recs {
+                    recs.insert(k.clone(), serde_json::to_value(v).unwrap_or(Value::Null));
+                }
+                let mut ddu = IndexMap::new();
+                ddu.insert(self.sup.store_key(), Value::Object(recs));
+                self.c.commit_logistics_artifacts(CommitArgs {
+                    description: format!("fluid_return:{}", sid),
+                    corridor_id: Some(format!("cor:pipe:{}", sid)),
+                    corridor_kind: Some("pipe_trunk".into()),
+                    corridor_entities: cor_ents,
+                    port_kind: Some("fluid".into()),
+                    port_resources: vec![fluid.into()],
+                    port_target: Some(producer_at),
+                    connector_id: format!("cor:pipe:{}", sid),
+                    built_entities: planned.clone(),
+                    module_id: sid.into(),
+                    district_data_updates: ddu,
+                    ..Default::default()
+                })?;
+                return Ok(json!({
+                    "ok": true, "id": sid, "job": sub.get("job").cloned().unwrap_or(Value::Null),
+                    "source": "return_tee", "root": root_id, "added_cap": py_round(added_cap, 3),
+                    "entities": planned.len(),
+                }));
+            }
+            for cf in &conflicts {
+                if let (Some(fx), Some(fy)) = (cf.get("x").and_then(as_f64), cf.get("y").and_then(as_f64)) {
+                    let (cx, cy) = (fx.floor() as i64, fy.floor() as i64);
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            avoid.insert((cx + dx, cy + dy));
+                        }
+                    }
+                }
+            }
+            let parts: Vec<String> = conflicts
+                .iter()
+                .take(3)
+                .map(|c| {
+                    let what = c.get("what").filter(|v| truthy(v)).or(c.get("name")).cloned().unwrap_or(Value::Null);
+                    py_tuple_repr(&[what, c.get("x").cloned().unwrap_or(Value::Null), c.get("y").cloned().unwrap_or(Value::Null), c.get("reason").cloned().unwrap_or(Value::Null)])
+                })
+                .collect();
+            last = format!("冲突 {} 处，例 [{}]", conflicts.len(), parts.join(", "));
+        }
+        Ok(json!({"ok": false, "id": sid, "reason": format!("回流支线连续 {} 次预检都有冲突：{}", attempts, last)}))
+    }
+
+    /// 读取未接通流体 ExternalPort 并铺设管线连通。
+    pub fn connect_unconnected_ports(&mut self, district_id: Option<&str>, fluid: Option<&str>, mode: Option<&str>, pole: Option<&str>) -> Result<Json> {
+        let did = district_id.map(String::from).unwrap_or_else(|| self.c.active_district_id());
+        if did != self.c.active_district_id() {
+            let sc = self.c.with_district(&did);
+            let mut ssup = Supplier::new(sc.clone())?;
+            let mut sfl = FluidSupplier::new(sc, &mut ssup);
+            return sfl.connect_unconnected_ports(Some(&did), fluid, mode, pole);
+        }
+        let data = self.data();
+        let cap = host_capability(&self.c, mode, None);
+        let eff_mode = cap.build_mode.clone();
+        let ports = self.c.get_unconnected_ports(Some(&did), Some("fluid"), Some("in"), fluid);
+        let use_pole = pole.map(String::from).unwrap_or_else(|| self.c.tech().best("pole", &data, None));
+        let anchors = self.c.bus_poles(Some(&did));
+        let mut connected = Vec::new();
+        for port in ports {
+            let sid = format!("port:{}", port.port_id);
+            let rate = if port.rate != 0.0 { port.rate } else { 10.0 };
+            let res = self.supply(&sid, &port.resource, port.tile, rate, &anchors, &eff_mode, &use_pole, 0.0, 3, &[], true)?;
+            let mut o = Map::new();
+            o.insert("port_id".into(), json!(port.port_id));
+            if let Some(m) = res.as_object() {
+                for (k, v) in m {
+                    o.insert(k.clone(), v.clone());
+                }
+            }
+            connected.push(Value::Object(o));
+        }
+        let ok = connected.iter().all(|r| r.get("ok").map(truthy).unwrap_or(false));
+        Ok(json!({"ok": ok, "district_id": did, "connected": connected}))
+    }
+}
+
+pub type FluidLogistics<'a> = FluidSupplier<'a>;
+
+/// On Aquilo, reserve aligned thermal crossing gate columns/rows (`x % 24 == 0` / `y % 24 == 0`)
+/// and 1-tile corridors sandwiched between parallel pipes so electric poles placed along pipelines
+/// never seal off a surface pipe from heat-pipe reachability.
+fn aquilo_pole_keepout(entities: &[Entity]) -> TS {
+    let mut pipes: HashSet<Tile> = HashSet::new();
+    for e in entities {
+        if matches!(e.name.as_str(), PIPE | PTG) {
+            pipes.insert(e.tile());
+        }
+    }
+    let mut keepout = TS::default();
+    for &(px, py) in &pipes {
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let t = (px + dx, py + dy);
+                if pipes.contains(&t) {
+                    continue;
+                }
+                let on_gate = t.0.rem_euclid(24) == 0 || t.1.rem_euclid(24) == 0;
+                let pinched_ns = pipes.contains(&(t.0, t.1 - 1)) && pipes.contains(&(t.0, t.1 + 1));
+                let pinched_ew = pipes.contains(&(t.0 - 1, t.1)) && pipes.contains(&(t.0 + 1, t.1));
+                if on_gate || pinched_ns || pinched_ew {
+                    keepout.insert(t);
+                }
+            }
+        }
+    }
+    keepout
+}
+
+#[allow(dead_code)]
+fn _unused(_: (f64, &str, &dyn Fn(Error) -> String)) {
+    let _ = as_str_lossy;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logistics::base::pump_tile_ok;
+
+    #[test]
+    fn aquilo_grid_rewrite_unblocks_meltable_shore_while_preserving_ammoniacal_ocean_intake() {
+        let mut grid = Grid::new(0, 0, 5, 4);
+        grid.put_chunk(0, 0, &[
+            json!("IIIII"),
+            json!("MMMMM"),
+            json!("MMMMM"),
+            json!("MMXMM"),
+        ]);
+        // Before rewrite: meltable shore is rejected by pump_tile_ok.
+        assert!(!pump_tile_ok(&grid, (2, 1), N));
+
+        // Rewrite meltable ('M') only: offshore pump fits on (2,1) facing North into 'I',
+        // outlet (2,2) is free, while cliff 'X' stays blocked.
+        let mut shore = grid.clone();
+        FluidSupplier::rewrite_aquilo_grid(&mut shore, true, false);
+        assert!(pump_tile_ok(&shore, (2, 1), N));
+        assert!(is_free_ch(shore.at((2, 2))));
+        assert_eq!(shore.at((2, 0)), b'I');
+        assert_eq!(shore.at((2, 3)), b'X');
+
+        // Rewrite both 'M' and 'I' (cross-channel pipe fallback): ocean becomes routable,
+        // hard obstacle 'X' remains blocked.
+        let mut cross = grid;
+        FluidSupplier::rewrite_aquilo_grid(&mut cross, true, true);
+        assert!(is_free_ch(cross.at((2, 0))));
+        assert!(is_free_ch(cross.at((2, 1))));
+        assert!(!is_free_ch(cross.at((2, 3))));
+    }
+
+    #[test]
+    fn vent_resource_maps_all_aquilo_vents() {
+        assert_eq!(vent_resource_of("crude-oil"), Some("crude-oil"));
+        assert_eq!(vent_resource_of("lithium-brine"), Some("lithium-brine"));
+        assert_eq!(vent_resource_of("fluorine"), Some("fluorine-vent"));
+        assert_eq!(vent_resource_of("ammonia"), None);
+    }
+
+    #[test]
+    fn port_exit_rays_open_recessed_aquilo_fluid_ports_for_start_and_goal() {
+        use crate::geometry::bus_layout::ModuleRec;
+        use crate::geometry::templates::base::Port;
+
+        let m_out = ModuleRec {
+            id: "p1:s1-ice".into(),
+            name: "cryo:ammoniacal-solution-separation".into(),
+            kind: "sa_cryo".into(),
+            x: -10,
+            y: 8,
+            width: 13,
+            height: 19, // heat-pipes extend south to y=26, padded box y1=28
+            entities: vec![],
+            ports: vec![Port::new("out", "ammonia", vec!["ammonia".into()], -1, 23, S, 22.5).external()],
+            external: vec!["ammonia".into()],
+            warnings: vec![],
+            info: Default::default(),
+        };
+        let m_in = ModuleRec {
+            id: "p1:s4-lithium".into(),
+            name: "cryo:lithium".into(),
+            kind: "sa_cryo".into(),
+            x: 32,
+            y: 8,
+            width: 14,
+            height: 21, // heat-pipes extend south to y=28, padded box y1=30
+            entities: vec![],
+            ports: vec![Port::new("in", "ammonia", vec!["ammonia".into()], 42, 25, N, 0.53).external()],
+            external: vec!["ammonia".into()],
+            warnings: vec![],
+            info: Default::default(),
+        };
+        let ends: HashSet<Tile> = [(-1, 24), (42, 26)].into_iter().collect();
+        let rays = FluidSupplier::port_exit_rays(&[m_out, m_in], &ends, "ammonia");
+        for y in 24..=28 {
+            assert!(rays.contains(&(-1, y)), "missing outlet ray tile (-1, {y})");
+        }
+        assert!(!rays.contains(&(-1, 29)));
+        for y in 26..=30 {
+            assert!(rays.contains(&(42, y)), "missing inlet ray tile (42, {y})");
+        }
+        assert!(!rays.contains(&(42, 31)));
+        assert!(!rays.contains(&(0, 24)), "neighboring heat-pipe column must not be opened");
+    }
+
+    #[test]
+    fn aquilo_pole_keepout_preserves_thermal_gates_and_inter_pipe_corridors() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut ents = Vec::new();
+        // Two parallel pipes at y=28 and y=30, with an aligned x=48 gate in y=28.
+        for x in 46..=56 {
+            if x != 48 {
+                ents.push(make(&data, if x == 47 || x == 49 { PTG } else { PIPE }, x, 28, N).unwrap());
+            }
+            ents.push(make(&data, PIPE, x, 30, N).unwrap());
+        }
+        let keepout = aquilo_pole_keepout(&ents);
+        assert!(keepout.contains(&(48, 28)), "x=48 thermal gate tile must stay pole-free");
+        assert!(keepout.contains(&(48, 27)), "north approach to x=48 gate must stay pole-free");
+        assert!(keepout.contains(&(48, 29)), "south approach to x=48 gate must stay pole-free");
+        assert!(keepout.contains(&(53, 29)), "1-tile corridor between parallel pipes must stay pole-free");
+        assert!(!keepout.contains(&(53, 31)), "open outer side away from gates stays available for poles");
+    }
+
+    #[test]
+    fn pole_hops_obeys_avoid_tiles_when_merged_into_taken() {
+        // When check_placement flags a pole on a cliff (-1020, 654), FluidSupplier::supply adds
+        // its 3x3 neighborhood to `avoid`; merging `avoid` into `taken` forces pole_hops to step
+        // clear on retry instead of repeating the same cliff conflict 3 times.
+        let mut bad = TS::default();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                bad.insert((-1020 + dx, 654 + dy));
+            }
+        }
+        let hops = Supplier::pole_hops((-1020, 660), &[(-1020, 648)], &bad, 7.5, (-1030, 640, -1010, 670), 4000)
+            .expect("should route pole chain around avoided cliff tiles");
+        assert!(!hops.is_empty());
+        assert!(hops.iter().all(|t| !bad.contains(t)), "hops hit avoided cliff tile: {hops:?}");
+    }
+}

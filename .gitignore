@@ -1,0 +1,18 @@
+# Rust build output
+/rust/target/
+/rust/target-*/
+/native/copt/target/
+/dist/
+/dist-ci/
+
+# Runtime files created by `fai setup` and the commander (keep the template)
+/server/*
+!/server/config.example.toml
+*.pw
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.tmp

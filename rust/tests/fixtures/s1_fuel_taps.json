@@ -1,0 +1,8 @@
+{
+  "root": {"cap": 0.5, "load": 0.37, "parent": null, "tappable": true},
+  "branch": {
+    "cap": 0.42, "load": 0.325,
+    "parent": ["p1:s3-iron-plate:in_a", "coal"], "tappable": true
+  },
+  "load": 0.0225
+}

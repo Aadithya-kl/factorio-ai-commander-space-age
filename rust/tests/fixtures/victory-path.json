@@ -1,0 +1,1033 @@
+{
+ "target": "stellar-discovery-solar-system-edge",
+ "generated": "2026-12-03 from Factorio 2.1.24 --dump-data (space-age enabled)",
+ "formal_run_researched_at": "2026-12-03T17:52 (34 techs, current rocket-silo)",
+ "path_total": 95,
+ "path_done": 31,
+ "off_path_researched": [
+  "circuit-network",
+  "gun-turret",
+  "steel-axe"
+ ],
+ "pack_left": {
+  "automation-science-pack": 21085,
+  "logistic-science-pack": 21065,
+  "military-science-pack": 4820,
+  "chemical-science-pack": 19700,
+  "space-science-pack": 16000,
+  "agricultural-science-pack": 12000,
+  "production-science-pack": 8500,
+  "utility-science-pack": 11650,
+  "metallurgic-science-pack": 9000,
+  "electromagnetic-science-pack": 8500,
+  "cryogenic-science-pack": 5500
+ },
+ "remaining_in_order": [
+  {
+   "tech": "construction-robotics",
+   "prerequisites": [
+    "robotics"
+   ],
+   "unit": {
+    "count": 100,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "explosives",
+   "prerequisites": [
+    "sulfur-processing"
+   ],
+   "unit": {
+    "count": 100,
+    "time": 15,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "military",
+   "prerequisites": [
+    "automation-science-pack"
+   ],
+   "unit": {
+    "count": 10,
+    "time": 15,
+    "ingredients": {
+     "automation-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "military-2",
+   "prerequisites": [
+    "military",
+    "steel-processing",
+    "logistic-science-pack"
+   ],
+   "unit": {
+    "count": 20,
+    "time": 15,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "stone-wall",
+   "prerequisites": [
+    "automation-science-pack"
+   ],
+   "unit": {
+    "count": 10,
+    "time": 10,
+    "ingredients": {
+     "automation-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "military-science-pack",
+   "prerequisites": [
+    "military-2",
+    "stone-wall"
+   ],
+   "unit": {
+    "count": 30,
+    "time": 15,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "rocketry",
+   "prerequisites": [
+    "explosives",
+    "flammables",
+    "military-science-pack"
+   ],
+   "unit": {
+    "count": 120,
+    "time": 15,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "military-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "rocket-silo",
+   "prerequisites": [
+    "concrete",
+    "rocket-fuel",
+    "processing-unit",
+    "logistic-robotics",
+    "low-density-structure",
+    "advanced-material-processing-2"
+   ],
+   "unit": {
+    "count": 1000,
+    "time": 60,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "space-platform",
+   "prerequisites": [
+    "rocket-silo"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "create-space-platform"
+   }
+  },
+  {
+   "tech": "space-science-pack",
+   "prerequisites": [
+    "space-platform"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "build-entity",
+    "entity": "asteroid-collector"
+   }
+  },
+  {
+   "tech": "space-platform-thruster",
+   "prerequisites": [
+    "space-science-pack"
+   ],
+   "unit": {
+    "count": 500,
+    "time": 60,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1,
+     "space-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "planet-discovery-gleba",
+   "prerequisites": [
+    "space-platform-thruster",
+    "landfill"
+   ],
+   "unit": {
+    "count": 1000,
+    "time": 60,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1,
+     "space-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "agriculture",
+   "prerequisites": [
+    "planet-discovery-gleba"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "mine-entity",
+    "entities": [
+     "iron-stromatolite"
+    ]
+   }
+  },
+  {
+   "tech": "yumako",
+   "prerequisites": [
+    "agriculture"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "mine-entity",
+    "entities": [
+     "yumako-tree"
+    ]
+   }
+  },
+  {
+   "tech": "jellynut",
+   "prerequisites": [
+    "agriculture"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "mine-entity",
+    "entities": [
+     "jellystem"
+    ]
+   }
+  },
+  {
+   "tech": "biochamber",
+   "prerequisites": [
+    "yumako",
+    "jellynut"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "craft-item",
+    "item": "nutrients",
+    "count": 10
+   }
+  },
+  {
+   "tech": "bioflux",
+   "prerequisites": [
+    "biochamber"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "craft-item",
+    "item": "biochamber"
+   }
+  },
+  {
+   "tech": "bioflux-processing",
+   "prerequisites": [
+    "bioflux"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "craft-item",
+    "item": "bioflux",
+    "count": 25
+   }
+  },
+  {
+   "tech": "bacteria-cultivation",
+   "prerequisites": [
+    "bioflux"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "craft-item",
+    "item": "bioflux"
+   }
+  },
+  {
+   "tech": "artificial-soil",
+   "prerequisites": [
+    "yumako",
+    "jellynut"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "craft-item",
+    "item": "nutrients",
+    "count": 500
+   }
+  },
+  {
+   "tech": "agricultural-science-pack",
+   "prerequisites": [
+    "bioflux-processing",
+    "bacteria-cultivation",
+    "artificial-soil"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "craft-item",
+    "item": "bioflux",
+    "count": 100
+   }
+  },
+  {
+   "tech": "carbon-fiber",
+   "prerequisites": [
+    "agricultural-science-pack"
+   ],
+   "unit": {
+    "count": 500,
+    "time": 60,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1,
+     "space-science-pack": 1,
+     "agricultural-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "stronger-explosives-1",
+   "prerequisites": [
+    "military-2"
+   ],
+   "unit": {
+    "count": 100,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "stronger-explosives-2",
+   "prerequisites": [
+    "stronger-explosives-1",
+    "military-science-pack"
+   ],
+   "unit": {
+    "count": 200,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "military-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "rocket-turret",
+   "prerequisites": [
+    "rocketry",
+    "carbon-fiber",
+    "stronger-explosives-2"
+   ],
+   "unit": {
+    "count": 1000,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "military-science-pack": 1,
+     "chemical-science-pack": 1,
+     "space-science-pack": 1,
+     "agricultural-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "modules",
+   "prerequisites": [
+    "advanced-circuit"
+   ],
+   "unit": {
+    "count": 100,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "productivity-module",
+   "prerequisites": [
+    "modules"
+   ],
+   "unit": {
+    "count": 50,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "logistics-2",
+   "prerequisites": [
+    "logistics",
+    "logistic-science-pack"
+   ],
+   "unit": {
+    "count": 200,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "railway",
+   "prerequisites": [
+    "logistics-2",
+    "engine"
+   ],
+   "unit": {
+    "count": 75,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "production-science-pack",
+   "prerequisites": [
+    "productivity-module",
+    "advanced-material-processing-2",
+    "railway"
+   ],
+   "unit": {
+    "count": 100,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "utility-science-pack",
+   "prerequisites": [
+    "robotics",
+    "processing-unit",
+    "low-density-structure"
+   ],
+   "unit": {
+    "count": 100,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "advanced-asteroid-processing",
+   "prerequisites": [
+    "agricultural-science-pack",
+    "production-science-pack",
+    "utility-science-pack"
+   ],
+   "unit": {
+    "count": 2000,
+    "time": 60,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1,
+     "production-science-pack": 1,
+     "utility-science-pack": 1,
+     "space-science-pack": 1,
+     "agricultural-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "heating-tower",
+   "prerequisites": [
+    "planet-discovery-gleba"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "mine-entity",
+    "entities": [
+     "copper-stromatolite"
+    ]
+   }
+  },
+  {
+   "tech": "planet-discovery-vulcanus",
+   "prerequisites": [
+    "space-platform-thruster"
+   ],
+   "unit": {
+    "count": 1000,
+    "time": 60,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1,
+     "space-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "calcite-processing",
+   "prerequisites": [
+    "planet-discovery-vulcanus"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "mine-entity",
+    "entities": [
+     "calcite"
+    ]
+   }
+  },
+  {
+   "tech": "tungsten-carbide",
+   "prerequisites": [
+    "planet-discovery-vulcanus"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "mine-entity",
+    "entities": [
+     "big-volcanic-rock",
+     "big-volcanic-rock-hot",
+     "huge-volcanic-rock",
+     "huge-volcanic-rock-hot",
+     "small-demolisher-corpse",
+     "medium-demolisher-corpse",
+     "big-demolisher-corpse"
+    ]
+   }
+  },
+  {
+   "tech": "foundry",
+   "prerequisites": [
+    "calcite-processing",
+    "tungsten-carbide"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "craft-item",
+    "item": "tungsten-carbide"
+   }
+  },
+  {
+   "tech": "big-mining-drill",
+   "prerequisites": [
+    "foundry",
+    "electric-mining-drill"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "craft-item",
+    "item": "foundry"
+   }
+  },
+  {
+   "tech": "tungsten-steel",
+   "prerequisites": [
+    "big-mining-drill"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "craft-item",
+    "item": "big-mining-drill"
+   }
+  },
+  {
+   "tech": "metallurgic-science-pack",
+   "prerequisites": [
+    "tungsten-steel"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "craft-item",
+    "item": "tungsten-plate"
+   }
+  },
+  {
+   "tech": "asteroid-reprocessing",
+   "prerequisites": [
+    "metallurgic-science-pack"
+   ],
+   "unit": {
+    "count": 500,
+    "time": 60,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1,
+     "space-science-pack": 1,
+     "metallurgic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "electric-energy-distribution-1",
+   "prerequisites": [
+    "steel-processing",
+    "logistic-science-pack"
+   ],
+   "unit": {
+    "count": 120,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "electric-energy-accumulators",
+   "prerequisites": [
+    "electric-energy-distribution-1",
+    "battery"
+   ],
+   "unit": {
+    "count": 150,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "planet-discovery-fulgora",
+   "prerequisites": [
+    "space-platform-thruster",
+    "electric-energy-accumulators"
+   ],
+   "unit": {
+    "count": 1000,
+    "time": 60,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1,
+     "space-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "recycling",
+   "prerequisites": [
+    "planet-discovery-fulgora"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "mine-entity",
+    "entities": [
+     "fulgoran-ruin-vault"
+    ]
+   }
+  },
+  {
+   "tech": "holmium-processing",
+   "prerequisites": [
+    "recycling"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "craft-item",
+    "item": "holmium-ore"
+   }
+  },
+  {
+   "tech": "electromagnetic-plant",
+   "prerequisites": [
+    "holmium-processing"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "craft-item",
+    "item": "holmium-plate",
+    "count": 50
+   }
+  },
+  {
+   "tech": "electromagnetic-science-pack",
+   "prerequisites": [
+    "electromagnetic-plant"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "craft-item",
+    "item": "supercapacitor"
+   }
+  },
+  {
+   "tech": "planet-discovery-aquilo",
+   "prerequisites": [
+    "rocket-turret",
+    "advanced-asteroid-processing",
+    "heating-tower",
+    "asteroid-reprocessing",
+    "electromagnetic-science-pack"
+   ],
+   "unit": {
+    "count": 3000,
+    "time": 60,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1,
+     "production-science-pack": 1,
+     "utility-science-pack": 1,
+     "space-science-pack": 1,
+     "metallurgic-science-pack": 1,
+     "agricultural-science-pack": 1,
+     "electromagnetic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "uranium-mining",
+   "prerequisites": [
+    "chemical-science-pack",
+    "concrete"
+   ],
+   "unit": {
+    "count": 100,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "uranium-processing",
+   "prerequisites": [
+    "uranium-mining"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "mine-entity",
+    "entity": "uranium-ore"
+   }
+  },
+  {
+   "tech": "nuclear-power",
+   "prerequisites": [
+    "uranium-processing"
+   ],
+   "unit": {
+    "count": 800,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "lithium-processing",
+   "prerequisites": [
+    "planet-discovery-aquilo"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "mine-entity",
+    "entities": [
+     "lithium-iceberg-big",
+     "lithium-iceberg-huge"
+    ]
+   }
+  },
+  {
+   "tech": "cryogenic-plant",
+   "prerequisites": [
+    "lithium-processing"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "craft-item",
+    "item": "lithium-plate"
+   }
+  },
+  {
+   "tech": "cryogenic-science-pack",
+   "prerequisites": [
+    "cryogenic-plant"
+   ],
+   "unit": null,
+   "trigger": {
+    "type": "craft-item",
+    "item": "cryogenic-plant"
+   }
+  },
+  {
+   "tech": "quantum-processor",
+   "prerequisites": [
+    "cryogenic-science-pack"
+   ],
+   "unit": {
+    "count": 500,
+    "time": 60,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1,
+     "production-science-pack": 1,
+     "utility-science-pack": 1,
+     "space-science-pack": 1,
+     "metallurgic-science-pack": 1,
+     "agricultural-science-pack": 1,
+     "electromagnetic-science-pack": 1,
+     "cryogenic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "fusion-reactor",
+   "prerequisites": [
+    "quantum-processor"
+   ],
+   "unit": {
+    "count": 2000,
+    "time": 60,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1,
+     "production-science-pack": 1,
+     "utility-science-pack": 1,
+     "space-science-pack": 1,
+     "metallurgic-science-pack": 1,
+     "agricultural-science-pack": 1,
+     "electromagnetic-science-pack": 1,
+     "cryogenic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "railgun",
+   "prerequisites": [
+    "quantum-processor"
+   ],
+   "unit": {
+    "count": 2000,
+    "time": 60,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1,
+     "military-science-pack": 1,
+     "utility-science-pack": 1,
+     "space-science-pack": 1,
+     "metallurgic-science-pack": 1,
+     "electromagnetic-science-pack": 1,
+     "agricultural-science-pack": 1,
+     "cryogenic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "automobilism",
+   "prerequisites": [
+    "engine",
+    "logistics-2"
+   ],
+   "unit": {
+    "count": 100,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "military-3",
+   "prerequisites": [
+    "chemical-science-pack",
+    "military-science-pack"
+   ],
+   "unit": {
+    "count": 100,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "military-science-pack": 1,
+     "chemical-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "tank",
+   "prerequisites": [
+    "automobilism",
+    "explosives",
+    "military-3"
+   ],
+   "unit": {
+    "count": 250,
+    "time": 30,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "military-science-pack": 1,
+     "chemical-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "military-4",
+   "prerequisites": [
+    "explosives",
+    "military-3",
+    "utility-science-pack"
+   ],
+   "unit": {
+    "count": 150,
+    "time": 45,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "military-science-pack": 1,
+     "chemical-science-pack": 1,
+     "utility-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "uranium-ammo",
+   "prerequisites": [
+    "military-4",
+    "tank",
+    "uranium-processing"
+   ],
+   "unit": {
+    "count": 1000,
+    "time": 45,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "military-science-pack": 1,
+     "chemical-science-pack": 1,
+     "utility-science-pack": 1
+    }
+   },
+   "trigger": null
+  },
+  {
+   "tech": "stellar-discovery-solar-system-edge",
+   "prerequisites": [
+    "fusion-reactor",
+    "railgun"
+   ],
+   "unit": {
+    "count": 1000,
+    "time": 60,
+    "ingredients": {
+     "automation-science-pack": 1,
+     "logistic-science-pack": 1,
+     "chemical-science-pack": 1,
+     "production-science-pack": 1,
+     "utility-science-pack": 1,
+     "space-science-pack": 1,
+     "metallurgic-science-pack": 1,
+     "agricultural-science-pack": 1,
+     "electromagnetic-science-pack": 1,
+     "cryogenic-science-pack": 1
+    }
+   },
+   "trigger": null
+  }
+ ]
+}

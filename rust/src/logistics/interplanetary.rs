@@ -1,0 +1,383 @@
+//! L6 跨行星太空物流：平台发射推进、时刻表、跨星航线编排。
+
+use super::base::{register_deferred_hook, LogisticsContext};
+use crate::core::utils::{as_f64, as_i64, as_str_lossy, lua_list, py_repr, truthy, Error, Json, Map, Result};
+use crate::geometry::templates::landing::PAD_MIN;
+use crate::geometry::templates::platform::{check_platform, platform_layout};
+use crate::rules::surface_ctx::canonical_planet;
+use crate::world::DeferredHook;
+use indexmap::IndexMap;
+use serde_json::{json, Value};
+
+pub const VALID_PLANETS: [&str; 5] = ["nauvis", "vulcanus", "fulgora", "gleba", "aquilo"];
+
+fn obj_or_empty(v: Json) -> Json {
+    if v.is_object() {
+        v
+    } else {
+        json!({})
+    }
+}
+
+fn gi(v: &Json, k: &str) -> i64 {
+    v.get(k).filter(|x| truthy(x)).and_then(as_i64).unwrap_or(0)
+}
+
+pub struct InterplanetaryLogistics {
+    pub c: LogisticsContext,
+}
+
+impl InterplanetaryLogistics {
+    pub fn new(c: LogisticsContext) -> Self {
+        InterplanetaryLogistics { c }
+    }
+
+    fn surf(&self) -> String {
+        self.c.s.read().unwrap().surface.clone()
+    }
+
+    pub fn set_platform_schedule(&self, name: &str, schedule: &Json, paused: Option<bool>) -> Result<Json> {
+        let mut args = json!({"name": name, "records": schedule, "schedule": schedule});
+        if let Some(p) = paused {
+            args["paused"] = json!(p);
+        }
+        Ok(obj_or_empty(self.c.bridge().call("platform_schedule", args)?))
+    }
+
+    pub fn platform_status(&self, name: &str, silos: &[Vec<f64>], roboports: &[Vec<f64>]) -> Result<Json> {
+        self.platform_status_inner(name, None, silos, roboports)
+    }
+
+    fn platform_status_inner(&self, name: &str, index: Option<u64>, silos: &[Vec<f64>], roboports: &[Vec<f64>]) -> Result<Json> {
+        let surf = self.surf();
+        let mut args = json!({"name": name, "surface": surf, "silos": silos});
+        let cmd = if let Some(i) = index {
+            args["index"] = json!(i);
+            "platform_status_owned"
+        } else {
+            "platform_status"
+        };
+        let mut st = obj_or_empty(self.c.bridge().call(cmd, args)?);
+        if !roboports.is_empty() {
+            st["network"] = self.c.bridge().call("platform_network", json!({"surface": surf, "roboports": roboports}))?;
+        }
+        let pads: Vec<Json> = match self.c.bridge().call("landing_pads", json!({"surface": surf})) {
+            Ok(r) => lua_list(r.get("pads").unwrap_or(&Value::Null)).to_vec(),
+            Err(_) => vec![],
+        };
+        if !pads.is_empty() {
+            st["landing"] = json!(pads);
+        }
+        Ok(st)
+    }
+
+    pub fn launch_platform_stage(&self, name: &str, layout: &str, planet: Option<&str>, silo_centers: &[Vec<f64>], landing_pad_centers: &[Vec<f64>], network_info: Json, roboport_centers: &[Vec<f64>]) -> Result<Json> {
+        let surf = self.surf();
+        let target_planet = planet.map(String::from).unwrap_or_else(|| canonical_planet(&surf));
+        if target_planet == "space-platform" {
+            return Err(Error::Command("不能在太空平台表面发射新平台，请先切换回行星表面或显式传入 planet".into()));
+        }
+        let data = self.c.data();
+        let lay = platform_layout(layout, &data).map_err(|e| Error::Command(e.to_string()))?;
+        let errors = check_platform(&lay, &data);
+        if !errors.is_empty() {
+            return Err(Error::Command(format!("平台布局 {layout} 未通过检查：{}", errors.join("、"))));
+        }
+        let made = obj_or_empty(self.c.bridge().call("platform_create_owned", json!({"name": name, "layout": layout, "planet": target_planet, "silos": silo_centers, "surface": surf}))?);
+        let mut out = json!({"ok": true, "network": network_info, "platform": made});
+        let index = made["index"].as_u64().filter(|i| *i > 0)
+            .ok_or_else(|| Error::Command("游戏未返回可核对的 AI 平台编号".into()))?;
+        let mut gargs = json!({"name": name, "index": index, "layout": layout});
+        if let Value::Object(m) = lay.ghost_spec() {
+            for (k, v) in m {
+                gargs[k] = v;
+            }
+        }
+        let gh = obj_or_empty(self.c.bridge().call("platform_ghosts_owned", gargs)?);
+        out["ghosts"] = gh.clone();
+        if !gh.get("ready").map(truthy).unwrap_or(false) {
+            let hook = DeferredHook::new(
+                &format!("platform:{}:draw_ghosts", name),
+                "hub_ready",
+                "draw_platform_ghosts",
+                crate::world::store::map_from(json!({"name": name, "index": index, "layout": layout, "planet": target_planet})),
+            );
+            let hid = hook.hook_id.clone();
+            register_deferred_hook(self.c.store.as_ref(), &surf, hook)?;
+            out["deferred_hook"] = json!(hid);
+            out["next"] = json!(format!("平台 {} 在等起步包（{}），已登记 DeferredHook(hub_ready -> draw_platform_ghosts)", name, made.get("state").map(py_str).unwrap_or_else(|| "None".into())));
+        } else {
+            out["next"] = json!("虚影已画，枢纽会向母星要材料、平台自己施工；用 space_ops(action='status') 看进度");
+        }
+        if !lay.exports.is_empty() {
+            if !landing_pad_centers.is_empty() {
+                let items: Map = lay.exports.keys().map(|k| (k.clone(), json!(PAD_MIN))).collect();
+                out["landing"] = obj_or_empty(self.c.bridge().call("landing_request", json!({"surface": surf, "pads": landing_pad_centers, "planet": target_planet, "items": items}))?);
+            } else {
+                out["landing"] = json!({"skipped": "没有 AI 着陆台：平台产出留在枢纽里"});
+            }
+        }
+        out["status"] = self.platform_status_inner(name, Some(index), silo_centers, roboport_centers)?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn setup_interplanetary_route(
+        &self,
+        name: &str,
+        from_planet: &str,
+        to_planet: &str,
+        items: &Json,
+        layout_hint: Option<&str>,
+        wait_ticks: i64,
+        paused: bool,
+        local_ai_pads: &[Vec<f64>],
+        src_ai_silos: &[Vec<f64>],
+    ) -> Result<Json> {
+        if name.trim().is_empty() {
+            return Err(Error::Command("平台名不能为空".into()));
+        }
+        let src = from_planet.trim().to_lowercase();
+        let dst = to_planet.trim().to_lowercase();
+        let opts = VALID_PLANETS.join(", ");
+        if !VALID_PLANETS.contains(&src.as_str()) {
+            return Err(Error::Command(format!("起点星球无效：{}，可选 {}", crate::core::utils::py_str_repr(from_planet), opts)));
+        }
+        if !VALID_PLANETS.contains(&dst.as_str()) {
+            return Err(Error::Command(format!("终点星球无效：{}，可选 {}", crate::core::utils::py_str_repr(to_planet), opts)));
+        }
+        if src == dst {
+            return Err(Error::Command(format!("起点与终点不能是同一颗星球（{}）", src)));
+        }
+        let Some(im) = items.as_object().filter(|m| !m.is_empty()) else {
+            return Err(Error::Command("跨星运货清单 items 不能为空".into()));
+        };
+        let mut clean: IndexMap<String, i64> = IndexMap::new();
+        for (it, cnt) in im {
+            if it.trim().is_empty() {
+                return Err(Error::Command(format!("物品名无效：{}", crate::core::utils::py_str_repr(it))));
+            }
+            let n = match cnt {
+                Value::Number(_) => as_f64(cnt).map(|f| f.trunc() as i64),
+                Value::String(s) => s.trim().parse::<i64>().ok(),
+                Value::Bool(b) => Some(*b as i64),
+                _ => None,
+            }
+            .ok_or_else(|| Error::Command(format!("物品 {} 的数量无效：{}", it, py_repr(cnt))))?;
+            if n <= 0 {
+                return Err(Error::Command(format!("物品 {} 的运输数量必须大于 0（当前 {}）", it, n)));
+            }
+            clean.insert(it.trim().to_string(), n);
+        }
+        if wait_ticks < 0 {
+            return Err(Error::Command("wait_ticks 不能小于 0".into()));
+        }
+        let surf = self.surf();
+        let mut warnings: Vec<String> = Vec::new();
+        let st = obj_or_empty(self.c.bridge().call("platform_status", json!({"name": name, "surface": surf, "silos": []}))?);
+        if st.get("exists") == Some(&json!(false)) {
+            return Err(Error::Command(format!("平台 {} 尚未创建，请先发射平台", name)));
+        }
+        let hub_ready = st.get("hub").map(truthy).unwrap_or(false);
+        if st.get("exists") == Some(&json!(true)) && !hub_ready {
+            warnings.push(format!("平台 {} 枢纽尚未建成（state={}），请求可能待枢纽就绪后才生效", name, st.get("state").map(py_str).unwrap_or_else(|| "None".into())));
+        }
+        let turrets = st.get("turrets").filter(|v| truthy(v)).cloned().unwrap_or(json!({}));
+        let ents = st.get("entities").filter(|v| truthy(v)).cloned().unwrap_or(json!({}));
+        let thrusters = gi(&st, "thrusters");
+        if hub_ready && thrusters <= 0 {
+            warnings.push(format!("平台 {} 当前未检测到推进器（thruster=0），将无法自主跨星航行", name));
+        }
+        let hint = layout_hint.unwrap_or("").trim().to_lowercase();
+        let heavy = ["aquilo_cruiser", "shattered_dreadnought"].contains(&hint.as_str());
+        let weak = ["basic", "science", "inner_freighter"].contains(&hint.as_str());
+        if src == "aquilo" || dst == "aquilo" {
+            let has_rocket = gi(&turrets, "rocket") > 0 || gi(&ents, "rocket-turret") > 0 || heavy;
+            let has_power = gi(&ents, "nuclear-reactor") > 0 || gi(&ents, "fusion-reactor") > 0 || heavy;
+            if (hub_ready && !has_rocket) || weak {
+                warnings.push("安全告警：阿奎罗（Aquilo）航线存在大型小行星，平台缺少火箭炮塔（rocket-turret），建议改用 aquilo_cruiser 或 shattered_dreadnought 模板".into());
+            }
+            if (hub_ready && !has_power) || weak {
+                warnings.push("安全告警：阿奎罗轨道光照仅 1%，平台缺少核反应堆或聚变反应堆，太阳能供电严重不足".into());
+            }
+        } else {
+            let has_def = gi(&turrets, "gun") > 0
+                || gi(&turrets, "rocket") > 0
+                || gi(&turrets, "laser") > 0
+                || gi(&ents, "gun-turret") > 0
+                || gi(&ents, "rocket-turret") > 0
+                || ["inner_freighter", "aquilo_cruiser", "shattered_dreadnought"].contains(&hint.as_str());
+            if (hub_ready && !has_def) || ["basic", "science"].contains(&hint.as_str()) {
+                warnings.push(format!("安全告警：跨星航线 {}→{} 存在中型小行星，平台缺少炮塔防线，建议先部署 inner_freighter 及以上武装舰", src, dst));
+            }
+        }
+        let items_json: Map = clean.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        let mut req_args = json!({
+            "name": name,
+            "planet": src,
+            "items": items_json,
+            "clear_group": format!("fai:{}->{}", src, dst),
+            "auto_min_delivery": true,
+            "replace_routes": true,
+        });
+        if !src_ai_silos.is_empty() {
+            req_args["silos"] = json!(src_ai_silos);
+        }
+        let requests = obj_or_empty(self.c.bridge().call("platform_requests", req_args)?);
+        let pads_raw = obj_or_empty(self.c.bridge().call("landing_pads", json!({"surface": dst}))?);
+        let all_pads: Vec<Json> = lua_list(pads_raw.get("pads").unwrap_or(&Value::Null)).to_vec();
+        let ai_pads: Vec<&Json> = all_pads.iter().filter(|p| p.is_object() && p.get("ai").map(truthy).unwrap_or(false)).collect();
+        let mut pad_coords: Vec<Vec<f64>> = ai_pads.iter().filter(|p| p.get("x").is_some() && p.get("y").is_some()).map(|p| vec![as_f64(&p["x"]).unwrap_or(0.0), as_f64(&p["y"]).unwrap_or(0.0)]).collect();
+        if pad_coords.is_empty() && dst == canonical_planet(&surf) && !local_ai_pads.is_empty() {
+            pad_coords = local_ai_pads.to_vec();
+        }
+        let landing = if !pad_coords.is_empty() {
+            obj_or_empty(self.c.bridge().call("landing_request", json!({"surface": dst, "pads": pad_coords, "planet": dst, "items": items_json}))?)
+        } else if !all_pads.is_empty() {
+            let mut keys: Vec<&String> = clean.keys().collect();
+            keys.sort();
+            warnings.push(format!("目标星球 {} 仅检测到非 AI 货运着陆台，按人类建筑保护未自动修改，请手动在该着陆台设置 {} 的轨道进口请求", dst, py_repr(&json!(keys))));
+            json!({"ok": false, "skipped": "non_ai_pad_only", "pads": all_pads.len()})
+        } else {
+            warnings.push(format!("目标星球 {} 尚未建造货运着陆台（cargo-landing-pad），平台运抵后货物将暂留在枢纽内", dst));
+            json!({"ok": false, "skipped": "no_landing_pad", "pads": 0})
+        };
+        let mut sorted: Vec<(&String, &i64)> = clean.iter().collect();
+        sorted.sort();
+        let mut load: Vec<Json> = sorted
+            .iter()
+            .map(|(it, cnt)| json!({"type": "item_count", "compare_type": "and", "condition": {"first_signal": {"type": "item", "name": it}, "comparator": ">=", "constant": cnt}}))
+            .collect();
+        let mut unload: Vec<Json> = sorted
+            .iter()
+            .map(|(it, _)| json!({"type": "item_count", "compare_type": "and", "condition": {"first_signal": {"type": "item", "name": it}, "comparator": "=", "constant": 0}}))
+            .collect();
+        if wait_ticks > 0 {
+            load.push(json!({"type": "inactivity", "compare_type": "or", "ticks": wait_ticks}));
+            unload.push(json!({"type": "inactivity", "compare_type": "or", "ticks": wait_ticks}));
+        }
+        let schedule = json!([{"station": src, "wait_conditions": load}, {"station": dst, "wait_conditions": unload}]);
+        let sres = self.set_platform_schedule(name, &schedule, Some(paused))?;
+        let ok_of = |v: &Json| v.get("ok").map(truthy).unwrap_or(true);
+        let ok = ok_of(&requests) && ok_of(&sres);
+        let mut sch = sres.as_object().cloned().unwrap_or_default();
+        sch.insert("records".into(), schedule);
+        let mut out = json!({"ok": ok, "name": name, "from_planet": src, "to_planet": dst, "items": items_json, "requests": requests,
+                  "landing": landing, "schedule": Value::Object(sch), "warnings": warnings});
+        if sres.get("stage").and_then(Value::as_str) == Some("prepare_departure") {
+            out["stage"] = json!("prepare_departure");
+            if let Some(dep) = sres.get("departure") {
+                out["departure"] = dep.clone();
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// 转成文本：字符串原样，其它按 repr 形式。
+fn py_str(v: &Json) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => py_repr(other),
+    }
+}
+
+#[allow(dead_code)]
+fn _unused() {
+    let _ = as_str_lossy;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InterplanetaryLogistics;
+    use crate::core::{Bridge, Json, Result, Settings};
+    use crate::logistics::LogisticsContext;
+    use crate::perception::PerceptionEngine;
+    use crate::rules::{gamedata::bundled_space_age, TechState};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex, RwLock};
+
+    struct RouteScheduleBridge {
+        schedule_reply: Mutex<Json>,
+    }
+
+    impl Bridge for RouteScheduleBridge {
+        fn call(&self, cmd: &str, _args: Json) -> Result<Json> {
+            match cmd {
+                "platform_status" => Ok(json!({
+                    "exists": true,
+                    "hub": true,
+                    "thrusters": 2,
+                    "turrets": {"gun": 6}
+                })),
+                "platform_requests" => Ok(json!({"ok": true})),
+                "landing_pads" => Ok(json!({"pads": [{"x": 10.0, "y": 20.0, "ai": true}]})),
+                "landing_request" => Ok(json!({"ok": true})),
+                "platform_schedule" => Ok(self.schedule_reply.lock().unwrap().clone()),
+                other => Err(crate::core::Error::Command(format!("unexpected cmd {other}"))),
+            }
+        }
+    }
+
+    #[test]
+    fn setup_route_surfaces_prepare_departure_stage_for_polling() {
+        let bridge = Arc::new(RouteScheduleBridge {
+            schedule_reply: Mutex::new(json!({
+                "ok": true,
+                "stage": "prepare_departure",
+                "platform_index": 2,
+                "departure": {"ready": false, "reason": "awaiting_propellant"}
+            })),
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "vulcanus".into(),
+            ..Default::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(bundled_space_age()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, None, None, None);
+        let logi = InterplanetaryLogistics::new(ctx);
+
+        let waiting = logi
+            .setup_interplanetary_route(
+                "Vulcanus freighter",
+                "nauvis",
+                "vulcanus",
+                &json!({"construction-robot": 20}),
+                Some("inner_freighter"),
+                1800,
+                false,
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(waiting["ok"], true);
+        assert_eq!(waiting["stage"], "prepare_departure");
+        assert_eq!(waiting["departure"]["reason"], "awaiting_propellant");
+
+        *bridge.schedule_reply.lock().unwrap() = json!({
+            "ok": true,
+            "paused": false,
+            "records_set": 2
+        });
+        let ready = logi
+            .setup_interplanetary_route(
+                "Vulcanus freighter",
+                "nauvis",
+                "vulcanus",
+                &json!({"construction-robot": 20}),
+                Some("inner_freighter"),
+                1800,
+                false,
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(ready["ok"], true);
+        assert!(ready.get("stage").is_none());
+    }
+}

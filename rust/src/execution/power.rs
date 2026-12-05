@@ -1,0 +1,2204 @@
+use crate::core::{
+    utils::{lua_list, py_round},
+    Error, Json, JsonExt, Result, Tile,
+};
+use crate::geometry::templates::{base::Layout, production};
+use crate::logistics::{
+    base::{dist_f, entlikes},
+    LogisticsContext,
+};
+use crate::world::{entities_to_asset_records, PlanStep, WorldTransaction};
+use crate::rules::gamedata::GameData;
+use serde_json::json;
+use std::collections::HashSet;
+use super::character::{self, Character};
+
+pub(super) fn ready_poles_near(ctx: &LogisticsContext, target: Tile, radius: f64) -> Result<Vec<Tile>> {
+    let view = ctx.bridge().call("pole_networks", json!({"surface":ctx.surface()}))?;
+    let target = (target.0 as f64 + 0.5, target.1 as f64 + 0.5);
+    let mut poles: Vec<_> = view.list_of("networks").iter()
+        .filter(|n| n.i64_or("gen_ready", 0) > 0)
+        .flat_map(|n| n.list_of("poles"))
+        .filter_map(|p| {
+            let pt = (p[0].as_f64()?,p[1].as_f64()?);
+            (dist_f(pt,target) <= radius).then_some((pt.0.floor() as i64,pt.1.floor() as i64))
+        }).collect();
+    poles.sort_unstable();
+    poles.dedup();
+    Ok(poles)
+}
+
+/// Pole tiles of every AI bus district (the bus and every module on it). Used to limit
+/// an automatic grid link to networks the AI built.
+pub(super) fn district_pole_anchors(ctx: &LogisticsContext) -> Vec<Tile> {
+    let data = ctx.data();
+    let states: Vec<crate::geometry::bus_layout::BusState> = ctx
+        .with_snap(|snap| {
+            snap.district_data
+                .values()
+                .filter_map(|blob| serde_json::from_value(blob.get("bus_state")?.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut tiles: Vec<Tile> = states
+        .into_iter()
+        .filter_map(|st| crate::geometry::bus_layout::BusManager::new(st, data.clone()).full_layout().ok())
+        .flat_map(|layout| layout.entities)
+        .filter(|e| data.poles.contains_key(&e.name))
+        // Every tile a pole covers: the game reports a 2x2 pole by its centre.
+        .flat_map(|e| e.tiles().collect::<Vec<_>>())
+        .collect();
+    tiles.sort_unstable();
+    tiles.dedup();
+    tiles
+}
+
+pub(super) fn is_generator_step(kind: &str) -> bool {
+    matches!(kind, "power" | "solar" | "nuclear" | "vulcanus_acid_power" | "heating_tower_power"
+        | "fulgora_lightning_power" | "fusion_power")
+}
+
+pub(crate) fn link(
+    ctx: &LogisticsContext,
+    mode: &str,
+    max_gap: f64,
+    dry_run: bool,
+    wait: bool,
+) -> Result<Json> {
+    link_selected(ctx, mode, max_gap, dry_run, wait, None)
+}
+
+thread_local! {
+    static DEFER_LINK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) struct DeferredPowerLinkGuard;
+
+impl Drop for DeferredPowerLinkGuard {
+    fn drop(&mut self) {
+        DEFER_LINK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// While active on the current thread, `link_anchors` skips automatic
+/// end-of-plan pole-linking so `gas_sink` can run its own journaled synchronous
+/// relay-link step (persisting intent before `build`, committing `grid_link`
+/// assets on `done`, and verifying live power status).
+pub(super) fn enter_deferred_link_scope() -> DeferredPowerLinkGuard {
+    DEFER_LINK_DEPTH.with(|d| d.set(d.get() + 1));
+    DeferredPowerLinkGuard
+}
+
+pub(super) fn link_anchors(
+    ctx: &LogisticsContext,
+    mode: &str,
+    max_gap: f64,
+    anchors: &[Tile],
+) -> Result<Json> {
+    if DEFER_LINK_DEPTH.with(|d| d.get() > 0) {
+        return Ok(json!({"ok": true, "deferred": true, "links": [], "power_state": "deferred"}));
+    }
+    let anchors = anchors.iter().copied().collect();
+    link_selected(ctx, mode, max_gap, false, true, Some(&anchors))
+}
+
+pub(super) struct PlannedAnchorLink {
+    pub from_net: String,
+    pub to_net: String,
+    pub district_id: String,
+    pub entities: Vec<crate::geometry::templates::base::Entity>,
+}
+
+pub(super) fn commit_grid_link_assets(
+    ctx: &LogisticsContext,
+    district_id: &str,
+    name: &str,
+    entities: &[crate::geometry::templates::base::Entity],
+) -> Result<()> {
+    if ctx.store.is_none() || entities.is_empty() {
+        return Ok(());
+    }
+    let surface = ctx.surface();
+    let mut tx = WorldTransaction::new("grid_link");
+    tx.upsert_assets = entities_to_asset_records(
+        &entlikes(entities),
+        "ai",
+        district_id,
+        name,
+        name,
+        false,
+    );
+    super::district::store(ctx)?.commit(&tx, Some(&surface))?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AnchorPowerStatus {
+    /// Every network touching `anchors` has at least one `gen_ready > 0` generator.
+    Powered,
+    /// At least one anchor pole is present on a network with `gen_ready == 0`.
+    Unpowered,
+    /// None of `anchors` were observed in `pole_networks` yet.
+    MissingPoles,
+}
+
+pub(super) fn anchors_power_status(
+    ctx: &LogisticsContext,
+    anchors: &[Tile],
+) -> Result<AnchorPowerStatus> {
+    if anchors.is_empty() {
+        return Ok(AnchorPowerStatus::MissingPoles);
+    }
+    let anchor_set: HashSet<Tile> = anchors.iter().copied().collect();
+    let view = ctx
+        .bridge()
+        .call("pole_networks", json!({"surface": ctx.surface()}))?;
+    let mut matched_any = false;
+    for net in view.list_of("networks") {
+        let touches_anchor = net.list_of("poles").iter().any(|p| {
+            p[0].as_f64()
+                .zip(p[1].as_f64())
+                .is_some_and(|(x, y)| anchor_set.contains(&(x.floor() as i64, y.floor() as i64)))
+        });
+        if !touches_anchor {
+            continue;
+        }
+        matched_any = true;
+        if net.i64_or("gen_ready", 0) <= 0 {
+            return Ok(AnchorPowerStatus::Unpowered);
+        }
+    }
+    Ok(if matched_any {
+        AnchorPowerStatus::Powered
+    } else {
+        AnchorPowerStatus::MissingPoles
+    })
+}
+
+fn can_support_grid(target: &Json, source: &Json) -> bool {
+    target["id"] != source["id"]
+        && source.i64_or("gen_ready", 0) > 0
+        && (target.i64_or("gen_ready", 0) == 0 || source.i64_or("starved", 0) == 0)
+}
+
+fn endpoint_wire_reach(pos: (f64, f64), data: &GameData) -> f64 {
+    let even_center = (pos.0 * 2.0).round() as i64 % 2 == 0
+        && (pos.1 * 2.0).round() as i64 % 2 == 0;
+    let target_size = if even_center { (2, 2) } else { (1, 1) };
+    data.poles
+        .values()
+        .filter(|spec| spec.size == target_size)
+        .map(|spec| spec.wire_distance)
+        .reduce(f64::min)
+        .unwrap_or(if even_center { 18.0 } else { 7.5 })
+}
+
+fn relay_pole_candidates(ctx: &LogisticsContext, data: &GameData) -> Vec<String> {
+    let primary = ctx.tech().best("pole", data, None);
+    let mut poles = Vec::new();
+    if !primary.is_empty() && data.poles.contains_key(&primary) {
+        poles.push(primary);
+    }
+    for candidate in ["medium-electric-pole", "big-electric-pole", "substation"] {
+        if !poles.iter().any(|p| p == candidate)
+            && data.poles.contains_key(candidate)
+            && ctx.tech().entity_enabled(candidate, data)
+        {
+            poles.push(candidate.into());
+        }
+    }
+    poles
+}
+
+fn plan_grid_relay(
+    ctx: &LogisticsContext,
+    from: (f64, f64),
+    to: (f64, f64),
+    pole: &str,
+    margin: i64,
+    mode: &str,
+) -> Result<(Vec<crate::geometry::templates::base::Entity>, Json)> {
+    let data = ctx.data();
+    let from_wire = Some(endpoint_wire_reach(from, &data));
+    let to_wire = Some(endpoint_wire_reach(to, &data));
+    let mut avoid = HashSet::new();
+    let mut previous_conflicts = None;
+    for _ in 0..10 {
+        let entities = match ctx.isolated_grid_link_between(
+            from, to, pole, margin, &avoid, from_wire, to_wire,
+        ) {
+            Ok(entities) => entities,
+            Err(Error::Command(_)) if previous_conflicts.is_some() => break,
+            Err(error) => return Err(error),
+        };
+        let mut check = ctx.bridge().call("check_placement", json!({
+            "surface": ctx.surface(), "mode": mode, "entities": ctx.to_specs(&entities),
+        }))?;
+        if mode == "instant"
+            && check["preflight"]["conflict"] != 0
+            && check["preflight"]["self_block"] == 0
+            && check["preflight"]["player_block"] == 0
+            && !check.list_of("conflicts").is_empty()
+            && check.list_of("conflicts").iter().all(|row| matches!(row["reason"].as_str(), Some("meltable" | "water")))
+        {
+            let mut diff = crate::geometry::bus_layout::Diff { add: entities.clone(), remove: vec![] };
+            if super::terrain::fill_blocking_water(ctx, "grid-relay", &mut check, &mut diff, false)? {
+                check = ctx.bridge().call("check_placement", json!({
+                    "surface": ctx.surface(), "mode": mode, "entities": ctx.to_specs(&entities),
+                }))?;
+            }
+        }
+        if check["preflight"]["conflict"] == 0 {
+            return Ok((entities, check));
+        }
+        let before = avoid.len();
+        for conflict in check.list_of("conflicts") {
+            if let Some(index) = conflict["i"].as_u64().and_then(|i| i.checked_sub(1)) {
+                if let Some(entity) = entities.get(index as usize) {
+                    avoid.extend(entity.tiles());
+                    continue;
+                }
+            }
+            if let (Some(cx), Some(cy)) = (conflict["x"].as_f64(), conflict["y"].as_f64()) {
+                avoid.insert((cx.floor() as i64, cy.floor() as i64));
+            }
+        }
+        previous_conflicts = Some(check);
+        if avoid.len() == before {
+            break;
+        }
+    }
+    Ok((vec![], previous_conflicts.expect("relay preflight recorded")))
+}
+
+fn select_candidate_pairs<'a>(
+    net: &Json,
+    from: &[(f64, f64)],
+    sources: &'a [(&'a Json, Vec<(f64, f64)>)],
+    max_gap: f64,
+    limit: usize,
+) -> (Option<(f64, (f64, f64), &'a Json, (f64, f64))>, Vec<(f64, (f64, f64), &'a Json, (f64, f64))>) {
+    let mut all: Vec<(f64, (f64, f64), &'a Json, (f64, f64))> = sources
+        .iter()
+        .filter(|(source, _)| can_support_grid(net, source))
+        .flat_map(|(source, poles)| {
+            let id = &source["id"];
+            from.iter().flat_map(move |&a| {
+                poles.iter().map(move |&b| (dist_f(a, b), a, id, b))
+            })
+        })
+        .collect();
+    all.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let nearest = all.first().copied();
+    let mut chosen: Vec<(f64, (f64, f64), &'a Json, (f64, f64))> = Vec::new();
+    for cand in all.into_iter().filter(|c| c.0 <= max_gap) {
+        if chosen.len() >= limit {
+            break;
+        }
+        if chosen.iter().all(|prev| dist_f(prev.1, cand.1) >= 4.0 || dist_f(prev.3, cand.3) >= 4.0) {
+            chosen.push(cand);
+        }
+    }
+    (nearest, chosen)
+}
+
+enum RelaySearchResult<'a> {
+    Planned {
+        gap: f64,
+        from: (f64, f64),
+        to_net: &'a Json,
+        to: (f64, f64),
+        pole: String,
+        entities: Vec<crate::geometry::templates::base::Entity>,
+    },
+    Conflict {
+        gap: f64,
+        from: (f64, f64),
+        to_net: &'a Json,
+        to: (f64, f64),
+        pole: String,
+        count: usize,
+        checked: Json,
+    },
+    Error(String),
+    None,
+}
+
+fn search_relay_candidates<'a>(
+    ctx: &LogisticsContext,
+    mode: &str,
+    gap: f64,
+    pole_candidates: &[String],
+    candidate_pairs: &[(f64, (f64, f64), &'a Json, (f64, f64))],
+) -> Result<RelaySearchResult<'a>> {
+    let mut fallback_conflict = None;
+    let mut fallback_error = None;
+    let ordered_poles: Vec<String> =
+        if gap > 64.0 && pole_candidates.iter().any(|p| p == "big-electric-pole") {
+            let mut v = vec!["big-electric-pole".to_string()];
+            v.extend(
+                pole_candidates
+                    .iter()
+                    .filter(|p| p.as_str() != "big-electric-pole")
+                    .cloned(),
+            );
+            v
+        } else {
+            pole_candidates.to_vec()
+        };
+    for wide in [false, true] {
+        for pole in &ordered_poles {
+            for &(cand_gap, cand_a, cand_id, cand_b) in candidate_pairs {
+                let base_margin = if cand_gap < 64.0 { 24 } else { 64 };
+                let margin = if wide {
+                    if base_margin >= 96 {
+                        continue;
+                    }
+                    96
+                } else {
+                    base_margin
+                };
+                match plan_grid_relay(ctx, cand_a, cand_b, pole, margin, mode) {
+                    Ok((entities, checked)) if checked["preflight"]["conflict"] == 0 => {
+                        return Ok(RelaySearchResult::Planned {
+                            gap: cand_gap,
+                            from: cand_a,
+                            to_net: cand_id,
+                            to: cand_b,
+                            pole: pole.clone(),
+                            entities,
+                        });
+                    }
+                    Ok((entities, checked)) => {
+                        if fallback_conflict.is_none() {
+                            fallback_conflict = Some((
+                                cand_gap,
+                                cand_a,
+                                cand_id,
+                                cand_b,
+                                pole.clone(),
+                                entities.len(),
+                                checked,
+                            ));
+                        }
+                    }
+                    Err(Error::Command(message)) => {
+                        if fallback_error.is_none() {
+                            fallback_error = Some(message);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+    if let Some((cand_gap, cand_a, cand_id, cand_b, pole, count, checked)) = fallback_conflict {
+        Ok(RelaySearchResult::Conflict {
+            gap: cand_gap,
+            from: cand_a,
+            to_net: cand_id,
+            to: cand_b,
+            pole,
+            count,
+            checked,
+        })
+    } else if let Some(msg) = fallback_error {
+        Ok(RelaySearchResult::Error(msg))
+    } else {
+        Ok(RelaySearchResult::None)
+    }
+}
+
+/// Plan a single relay pole line for an unpowered anchored network without
+/// submitting `build` yet so callers can persist their intent before building.
+pub(super) fn plan_next_anchor_link(
+    ctx: &LogisticsContext,
+    mode: &str,
+    max_gap: f64,
+    anchors: &[Tile],
+) -> Result<PlannedAnchorLink> {
+    let anchor_set: HashSet<Tile> = anchors.iter().copied().collect();
+    let surface = ctx.surface();
+    let view = ctx
+        .bridge()
+        .call("pole_networks", json!({"surface": surface}))?;
+    let networks = view.list_of("networks");
+    let points = |net: &Json| -> Vec<(f64, f64)> {
+        net.list_of("poles")
+            .iter()
+            .filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?)))
+            .collect()
+    };
+    let sources: Vec<_> = networks
+        .iter()
+        .filter(|n| n.i64_or("gen_ready", 0) > 0)
+        .map(|n| (n, points(n)))
+        .filter(|(_, poles)| !poles.is_empty())
+        .collect();
+    if sources.is_empty() {
+        return Err(Error::Command(
+            "没有可用发电源，检查锅炉燃料和供水。".into(),
+        ));
+    }
+    let data = ctx.data();
+    let pole_candidates = relay_pole_candidates(ctx, &data);
+    let tile = |(x, y): (f64, f64)| -> Tile { (x.floor() as i64, y.floor() as i64) };
+    let mut last_reason = None;
+    for net in networks
+        .iter()
+        .filter(|n| n.i64_or("gen_ready", 0) <= 0 || n.i64_or("starved", 0) > 0)
+    {
+        let from = points(net);
+        if !from.iter().any(|&p| anchor_set.contains(&tile(p))) {
+            continue;
+        }
+        let (nearest, candidate_pairs) = select_candidate_pairs(net, &from, &sources, max_gap, 4);
+        let Some((gap, _, _, _)) = nearest else {
+            last_reason = Some("找不到可支援的正常电网".into());
+            continue;
+        };
+        if candidate_pairs.is_empty() {
+            last_reason = Some(format!("两网最近距离 {gap:.1} 格超过 max_gap={max_gap}"));
+            continue;
+        }
+        match search_relay_candidates(ctx, mode, gap, &pole_candidates, &candidate_pairs)? {
+            RelaySearchResult::Planned {
+                to_net, entities, ..
+            } if !entities.is_empty() => {
+                return Ok(PlannedAnchorLink {
+                    from_net: net["id"].to_string(),
+                    to_net: to_net.to_string(),
+                    district_id: ctx.active_district_id(),
+                    entities,
+                });
+            }
+            RelaySearchResult::Planned { .. } => {
+                last_reason = Some("未生成需要施工的中继杆布局".into());
+            }
+            RelaySearchResult::Conflict { .. } => {
+                last_reason = Some("中继杆现场预检有冲突，未施工".into());
+            }
+            RelaySearchResult::Error(msg) => {
+                last_reason = Some(msg);
+            }
+            RelaySearchResult::None => {}
+        }
+    }
+    Err(Error::Command(last_reason.unwrap_or_else(|| {
+        "余气发电模块未找到可连接的有电电网".into()
+    })))
+}
+
+fn link_selected(
+    ctx: &LogisticsContext,
+    mode: &str,
+    max_gap: f64,
+    dry_run: bool,
+    wait: bool,
+    anchors: Option<&HashSet<Tile>>,
+) -> Result<Json> {
+    let surface = ctx.surface();
+    let view = ctx
+        .bridge()
+        .call("pole_networks", json!({"surface":surface}))?;
+    let networks = view.list_of("networks");
+    let points = |net: &Json| -> Vec<(f64, f64)> {
+        net.list_of("poles")
+            .iter()
+            .filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?)))
+            .collect()
+    };
+    let sources: Vec<_> = networks
+        .iter()
+        .filter(|n| n.i64_or("gen_ready", 0) > 0)
+        .map(|n| (n, points(n)))
+        .filter(|(_, poles)| !poles.is_empty())
+        .collect();
+    let summary:Vec<_>=networks.iter().map(|n|json!({"id":n["id"],"poles":n.list_of("poles").len(),
+        "gen_ready":n.i64_or("gen_ready",0),"consumers":n.i64_or("consumers",0),"starved":n.i64_or("starved",0)})).collect();
+    let mut links = Vec::new();
+    let mut lacks_source = false;
+    let mut overloaded_without_source = false;
+    let data = ctx.data();
+    let pole_candidates = relay_pole_candidates(ctx, &data);
+    for net in networks.iter().filter(|n| {
+        n.i64_or("starved", 0) > 0
+            || (n.i64_or("consumers", 0) > 0
+                && n.i64_or("gen_ready", 0) == 0
+                && (anchors.is_some() || n.i64_or("gen_total", 0) == 0))
+    }) {
+        let from = points(net);
+        let tile = |(x, y): (f64, f64)| -> Tile { (x.floor() as i64, y.floor() as i64) };
+        if anchors.is_some_and(|anchors| !from.iter().any(|&p| anchors.contains(&tile(p)))) {
+            continue;
+        }
+        let (nearest, candidate_pairs) = select_candidate_pairs(net, &from, &sources, max_gap, 4);
+        let Some((gap, a, id, b)) = nearest else {
+            if net.i64_or("gen_ready", 0) == 0 {
+                lacks_source = true;
+            } else {
+                overloaded_without_source = true;
+            }
+            continue;
+        };
+        let mut row = json!({"from_net":net["id"],"to_net":id,"from":a,"to":b,"gap":py_round(gap,1),"starved":net["starved"]});
+        if candidate_pairs.is_empty() {
+            row["skipped"] = json!(format!("两网最近距离 {gap:.1} 格超过 max_gap={max_gap}"));
+        } else {
+            match search_relay_candidates(ctx, mode, gap, &pole_candidates, &candidate_pairs)? {
+                RelaySearchResult::Planned {
+                    gap: cand_gap,
+                    from: cand_a,
+                    to_net: cand_id,
+                    to: cand_b,
+                    pole: chosen_pole,
+                    entities,
+                } => {
+                    row["to_net"] = cand_id.clone();
+                    row["from"] = json!(cand_a);
+                    row["to"] = json!(cand_b);
+                    row["gap"] = json!(py_round(cand_gap, 1));
+                    row["pole"] = json!(chosen_pole);
+                    row["poles"] = json!(entities.len());
+                    if !dry_run && !entities.is_empty() {
+                        let name = format!("grid-link:{}:{}", net["id"], cand_id);
+                        let build = ctx.bridge().call(
+                            "build",
+                            json!({"entities":ctx.to_specs(&entities),"surface":surface,
+                            "mode":mode,"label":name,"atomic":true}),
+                        )?;
+                        row["accepted"] = build["accepted"].clone();
+                        row["job"] = build["job"].clone();
+                        if build["accepted"] != true {
+                            row["reason"] =
+                                build.get("reason").unwrap_or(&build["conflicts"]).clone();
+                            row["conflicts"] = build["conflicts"].clone();
+                        } else {
+                            let job = build["job"].as_i64().expect("Factorio job ID");
+                            let status = if wait {
+                                ctx.wait_job(job, 600.0)?
+                            } else {
+                                ctx.job_status(job)?
+                            };
+                            row["state"] = status["state"].clone();
+                            if status["state"] == "done" {
+                                commit_grid_link_assets(
+                                    ctx,
+                                    &ctx.active_district_id(),
+                                    &name,
+                                    &entities,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                RelaySearchResult::Conflict {
+                    gap: cand_gap,
+                    from: cand_a,
+                    to_net: cand_id,
+                    to: cand_b,
+                    pole: chosen_pole,
+                    count,
+                    checked,
+                } => {
+                    row["to_net"] = cand_id.clone();
+                    row["from"] = json!(cand_a);
+                    row["to"] = json!(cand_b);
+                    row["gap"] = json!(py_round(cand_gap, 1));
+                    row["pole"] = json!(chosen_pole);
+                    row["poles"] = json!(count);
+                    row["reason"] = json!("中继杆现场预检有冲突，未施工");
+                    row["conflicts"] = checked["conflicts"].clone();
+                }
+                RelaySearchResult::Error(message) => {
+                    row["error"] = json!(message);
+                }
+                RelaySearchResult::None => {}
+            }
+        }
+        links.push(row);
+    }
+    if !dry_run && mode != "ghost" && links.iter().any(|link| link["state"] == "done") {
+        let after = ctx.bridge().call("pole_networks", json!({"surface":surface}))?;
+        for row in links.iter_mut().filter(|r| r["state"] == "done") {
+            let center = |key: &str| (row[key][0].as_f64().unwrap_or_default(), row[key][1].as_f64().unwrap_or_default());
+            let (from, to) = (center("from"), center("to"));
+            let connected = after.list_of("networks").iter().find(|net| {
+                if net.i64_or("gen_ready", 0) <= 0 { return false; }
+                let centers = points(net);
+                centers.iter().any(|&p| dist_f(p, from) < 0.25)
+                    && centers.iter().any(|&p| dist_f(p, to) < 0.25)
+            });
+            match connected {
+                Some(net) => row["observed_power_network"] = net["id"].clone(),
+                None => {
+                    row["state"] = json!("link_incomplete");
+                    row["reason"] = json!("中继杆已施工，但两端尚未接入同一张有可用电源的电网");
+                }
+            }
+        }
+    }
+    let ok = !lacks_source && !overloaded_without_source && links.iter().all(|r| {
+        r["error"].is_null()
+            && r["reason"].is_null()
+            && r["skipped"].is_null()
+            && !matches!(
+                r["state"].as_str(),
+                Some("blocked" | "failed" | "cancelled" | "gone" | "done_with_conflicts" | "link_incomplete")
+            )
+    });
+    let outcome = if sources.is_empty() {
+        "no_ready_source"
+    } else if links.is_empty() && overloaded_without_source {
+        "no_healthy_grid_to_link"
+    } else if !ok {
+        "needs_attention"
+    } else if links.is_empty() {
+        "no_isolated_power_network"
+    } else if dry_run {
+        "planned"
+    } else if links.iter().any(|r| matches!(r["state"].as_str(), Some("running" | "queued"))) {
+        "submitted"
+    } else {
+        "check_original_consumer"
+    };
+    let mut out = json!({"networks":summary,"links":links,"ok":ok,"power_state":outcome});
+    if let Some(pending) = links
+        .iter()
+        .find(|r| matches!(r["state"].as_str(), Some("running" | "queued")))
+    {
+        out["in_progress"] = json!({"state":pending["state"],"job":pending["job"]});
+    }
+    if sources.is_empty() {
+        out["note"] = json!("没有可用发电源，检查锅炉燃料和供水。");
+    } else if overloaded_without_source {
+        out["note"] = json!("部分电网已有电源但仍缺电，没有可支援的正常电网。请检查发电容量和燃料。");
+    }
+    Ok(out)
+}
+
+/// Unify newly constructed generator networks (e.g. Stage 11's standalone steam expansion)
+/// with existing AI district power grids even when the existing grid currently reports
+/// `starved == 0` (idle between research stages). Without this, expansion power stays on an
+/// isolated pole network until brownout occurs.
+pub(super) fn merge_generator_grids(
+    ctx: &LogisticsContext,
+    mode: &str,
+    max_gap: f64,
+    generator_anchors: &[Tile],
+) -> Result<Json> {
+    if mode == "ghost" || generator_anchors.is_empty() {
+        return Ok(json!({"ok": true, "links": [], "power_state": "skipped"}));
+    }
+    let district_anchors: HashSet<Tile> = district_pole_anchors(ctx).into_iter().collect();
+    if district_anchors.is_empty() {
+        return Ok(json!({"ok": true, "links": [], "power_state": "no_district_grid"}));
+    }
+    let gen_anchor_set: HashSet<Tile> = generator_anchors.iter().copied().collect();
+    let surface = ctx.surface();
+    let view = ctx
+        .bridge()
+        .call("pole_networks", json!({"surface": surface}))?;
+    let networks = view.list_of("networks");
+    let points = |net: &Json| -> Vec<(f64, f64)> {
+        net.list_of("poles")
+            .iter()
+            .filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?)))
+            .collect()
+    };
+    let tile = |(x, y): (f64, f64)| -> Tile { (x.floor() as i64, y.floor() as i64) };
+    let mut target_sources: Vec<(&Json, Vec<(f64, f64)>)> = Vec::new();
+    let mut gen_nets: Vec<(&Json, Vec<(f64, f64)>)> = Vec::new();
+    for net in networks {
+        let poles = points(net);
+        if poles.is_empty() {
+            continue;
+        }
+        let touches_gen = poles.iter().any(|&p| gen_anchor_set.contains(&tile(p)));
+        let touches_dist = poles.iter().any(|&p| district_anchors.contains(&tile(p)));
+        if touches_dist {
+            target_sources.push((net, poles.clone()));
+        }
+        if touches_gen && !touches_dist {
+            gen_nets.push((net, poles));
+        }
+    }
+    if gen_nets.is_empty() || target_sources.is_empty() {
+        return Ok(json!({"ok": true, "links": [], "power_state": "already_unified"}));
+    }
+    let data = ctx.data();
+    let pole_candidates = relay_pole_candidates(ctx, &data);
+    let mut links = Vec::new();
+    for (gen_net, from) in gen_nets {
+        let mut all: Vec<(f64, (f64, f64), &Json, (f64, f64))> = target_sources
+            .iter()
+            .filter(|(dst, _)| dst["id"] != gen_net["id"])
+            .flat_map(|(dst, poles)| {
+                let id = &dst["id"];
+                from.iter()
+                    .flat_map(move |&a| poles.iter().map(move |&b| (dist_f(a, b), a, id, b)))
+            })
+            .collect();
+        all.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let Some(&(gap, a, id, b)) = all.first() else {
+            continue;
+        };
+        let mut chosen = Vec::new();
+        for cand in all.into_iter().filter(|c| c.0 <= max_gap) {
+            if chosen.len() >= 4 {
+                break;
+            }
+            if chosen
+                .iter()
+                .all(|prev: &(f64, (f64, f64), &Json, (f64, f64))| {
+                    dist_f(prev.1, cand.1) >= 4.0 || dist_f(prev.3, cand.3) >= 4.0
+                })
+            {
+                chosen.push(cand);
+            }
+        }
+        let mut row = json!({
+            "from_net": gen_net["id"],
+            "to_net": id,
+            "from": a,
+            "to": b,
+            "gap": py_round(gap, 1),
+            "merge_generator": true,
+        });
+        if chosen.is_empty() {
+            row["skipped"] = json!(format!("新建电站距既有电网 {gap:.1} 格超过 max_gap={max_gap}"));
+        } else {
+            match search_relay_candidates(ctx, mode, gap, &pole_candidates, &chosen)? {
+                RelaySearchResult::Planned {
+                    gap: cand_gap,
+                    from: cand_a,
+                    to_net: cand_id,
+                    to: cand_b,
+                    pole: chosen_pole,
+                    entities,
+                } if !entities.is_empty() => {
+                    row["to_net"] = cand_id.clone();
+                    row["from"] = json!(cand_a);
+                    row["to"] = json!(cand_b);
+                    row["gap"] = json!(py_round(cand_gap, 1));
+                    row["pole"] = json!(chosen_pole);
+                    row["poles"] = json!(entities.len());
+                    let name = format!("grid-merge:{}:{}", gen_net["id"], cand_id);
+                    let build = ctx.bridge().call(
+                        "build",
+                        json!({"entities": ctx.to_specs(&entities), "surface": surface,
+                               "mode": mode, "label": name, "atomic": true}),
+                    )?;
+                    row["accepted"] = build["accepted"].clone();
+                    row["job"] = build["job"].clone();
+                    if build["accepted"] == true {
+                        if let Some(job) = build["job"].as_i64() {
+                            let status = ctx.wait_job(job, 600.0)?;
+                            row["state"] = status["state"].clone();
+                            if status["state"] == "done" {
+                                commit_grid_link_assets(
+                                    ctx,
+                                    &ctx.active_district_id(),
+                                    &name,
+                                    &entities,
+                                )?;
+                            }
+                        }
+                    } else {
+                        row["reason"] = build.get("reason").unwrap_or(&build["conflicts"]).clone();
+                    }
+                }
+                RelaySearchResult::Conflict { checked, .. } => {
+                    row["reason"] = json!("并网中继杆现场预检有冲突，未施工");
+                    row["conflicts"] = checked["conflicts"].clone();
+                }
+                RelaySearchResult::Error(msg) => row["error"] = json!(msg),
+                _ => {}
+            }
+        }
+        links.push(row);
+    }
+    let ok = links.iter().all(|r| {
+        r["error"].is_null()
+            && r["reason"].is_null()
+            && r["skipped"].is_null()
+            && !matches!(
+                r["state"].as_str(),
+                Some("blocked" | "failed" | "cancelled" | "gone" | "done_with_conflicts")
+            )
+    });
+    Ok(json!({"ok": ok, "links": links, "power_state": if links.is_empty() { "already_unified" } else { "merged" }}))
+}
+
+fn surface_agent_id(ctx: &LogisticsContext) -> String {
+    let base = ctx.settings().agent_id.clone();
+    let planet = crate::rules::surface_ctx::canonical_planet(&ctx.surface());
+    if planet == "nauvis" {
+        base
+    } else {
+        format!("{base}-{planet}")
+    }
+}
+
+pub(crate) fn kickstart(ctx: &LogisticsContext, power: &PlanStep, mode: &str) -> Result<Json> {
+    if mode == "ghost" {
+        return Ok(json!({"note":"电站虚影完工后给锅炉和烧煤机械臂加煤。"}));
+    }
+    if power.kind == "heating_tower_power" {
+        return kickstart_heating_tower(ctx, power);
+    }
+    let layout = installed_layout("power", &json!(power.params), &ctx.data())?;
+    let (x0, y0, x1, y1) = layout.bbox();
+    let center = ((x0 + x1) as f64 / 2.0, (y0 + y1) as f64 / 2.0);
+    let radius = (x1 - x0).max(y1 - y0) as f64 / 2.0 + 2.0;
+    let burners = layout.entities.iter()
+        .filter(|e| matches!(e.name.as_str(), "boiler" | "burner-inserter"))
+        .count() as i64;
+    if mode == "instant" {
+        let config = ctx.bridge().call("get_config", json!({}))?;
+        if config["allow_cheats"] == true || config["free_materials"] == true {
+            let value = ctx.bridge().call(
+                "kickstart_fuel",
+                json!({"area":[[x0,y0],[x1,y1]],"item":"coal","count":5,"surface":ctx.surface()}),
+            )?;
+            return Ok(json!({"fueled":lua_list(&value["fueled"]).len()}));
+        }
+        let planet = crate::rules::surface_ctx::canonical_planet(&ctx.surface());
+        let worker = Character::new(ctx, surface_agent_id(ctx), 120.0);
+        worker.command("spawn", json!({
+            "surface": ctx.surface(),
+            "position": character::point(center),
+            "no_starter_kit": planet != "nauvis",
+        }))?;
+        worker.idle()?;
+        let bootstrap = character::state(ctx)?;
+        worker.coal(&bootstrap, burners * 10 + 10)?;
+        worker.fuel(center, radius, &["boiler", "burner-inserter"])?;
+        return Ok(json!({"ok":true,"fuel_source":"engineer_inventory"}));
+    }
+    ctx.dispatch_agent_command("supply", json!({"items":{"coal":5*burners+5}}))?;
+    ctx.dispatch_agent_command(
+        "refuel",
+        json!({"position":character::point(center),"radius":radius,"min":5,"fuel":"coal"}),
+    )
+}
+
+/// Aquilo 加热塔冷启动点火（零作弊）：通过 AI 工程师角色从地表箱子/货运着陆台拾取真实可燃燃料并填入加热塔。
+fn kickstart_heating_tower(ctx: &LogisticsContext, power: &PlanStep) -> Result<Json> {
+    let layout = installed_layout(&power.kind, &json!(power.params), &ctx.data())?;
+    let (x0, y0, x1, y1) = layout.bbox();
+    let center = ((x0 + x1) as f64 / 2.0, (y0 + y1) as f64 / 2.0);
+    let agent_id = surface_agent_id(ctx);
+    let worker = Character::new(ctx, agent_id.clone(), 120.0);
+    worker.command("spawn", json!({
+        "surface": ctx.surface(),
+        "position": character::point(center),
+        "name": "Aquilo Kickstart Engineer",
+        "no_starter_kit": true,
+    }))?;
+    worker.idle()?;
+    let fuel_candidates = ["rocket-fuel", "solid-fuel", "nuclear-fuel", "coal", "carbon"];
+    let mut inv = worker.inventory()?;
+    let mut chosen_fuel = fuel_candidates
+        .iter()
+        .find(|&&item| inv.get(item).copied().unwrap_or(0) > 0)
+        .copied();
+    if chosen_fuel.is_none() {
+        let wanted: std::collections::BTreeMap<String, i64> = fuel_candidates
+            .iter()
+            .map(|&f| (f.to_string(), 960))
+            .collect();
+        // Exclude wooden-chest so we collect from landing-drop steel/iron/logistic chests or
+        // cargo-landing-pad without stealing back from our own power-plant wooden-chest buffer.
+        let _ = worker.act("collect", json!({
+            "position": character::point((0.0, 0.0)),
+            "radius": 256.0,
+            "entity_names": ["steel-chest", "iron-chest", "cargo-landing-pad", "passive-provider-chest", "storage-chest"],
+            "slot": "chest",
+            "items": wanted,
+            "ai_only": false,
+        }));
+        inv = worker.inventory()?;
+        chosen_fuel = fuel_candidates
+            .iter()
+            .find(|&&item| inv.get(item).copied().unwrap_or(0) > 0)
+            .copied();
+    }
+    let Some(fuel) = chosen_fuel else {
+        return Ok(json!({
+            "ok": false,
+            "fuel_source": "none",
+            "note": "Aquilo 地表与工程师背包均无初始点火燃料，请先由太空平台空投 rocket-fuel / solid-fuel 以点燃加热塔"
+        }));
+    };
+    let initial = inv.get(fuel).copied().unwrap_or(0);
+    let power_chest = layout.entities.iter().find(|e| e.name == "wooden-chest").map(|e| e.center());
+    let (tower_cnt, all_chests): (i64, Vec<((f64, f64), bool)>) = ctx
+        .with_snap(|snap| {
+            let tc = snap
+                .assets
+                .assets
+                .values()
+                .filter(|a| a.owner == "ai" && a.name == "heating-tower")
+                .count() as i64;
+            let ch = snap
+                .assets
+                .assets
+                .values()
+                .filter(|a| a.owner == "ai" && a.name == "wooden-chest")
+                .map(|a| ((a.x as f64 + 0.5, a.y as f64 + 0.5), a.module_id.ends_with(":outpost")))
+                .collect::<Vec<_>>();
+            (tc, ch)
+        })
+        .unwrap_or((0, Vec::new()));
+    let mut bus_chests: Vec<(f64, f64)> = Vec::new();
+    let mut outpost_chests: Vec<(f64, f64)> = Vec::new();
+    for (pos, is_outpost) in all_chests {
+        if power_chest.is_some_and(|pc| (pos.0 - pc.0).abs() + (pos.1 - pc.1).abs() <= 2.0) {
+            continue;
+        }
+        if is_outpost {
+            outpost_chests.push(pos);
+        } else {
+            bus_chests.push(pos);
+        }
+    }
+    let has_boosters = !bus_chests.is_empty() || !outpost_chests.is_empty();
+    let mut buffered = 0i64;
+    // Ignite the local power-plant heating-towers directly (radius=16 around power center) so
+    // their internal fuel belt thaws and pulls the remaining reserve from `power_chest`.
+    // Never run a 256-tile multi-tower `refuel` across spread-out bus/outpost boosters:
+    // walking between distant outposts takes longer than a tower takes to burn below `min`,
+    // causing `steps.refuel` to ping-pong and drain the entire supply into the nearest towers.
+    // Bus and outpost boosters use direct chest -> burner-inserter -> tower transfers (no belt,
+    // burner-inserter never freezes), so putting directly into each wooden-chest lights them
+    // cleanly without any refuel ping-pong.
+    {
+        let local_amount = if fuel == "nuclear-fuel" {
+            2
+        } else if fuel == "rocket-fuel" {
+            10.min((initial / 4).max(1))
+        } else {
+            20.min((initial / 4).max(1))
+        };
+        let _ = worker.act("refuel", json!({
+            "position": character::point(center),
+            "radius": 18.0,
+            "entity_names": ["heating-tower"],
+            "fuel": fuel,
+            "min": local_amount.min(5),
+            "amount": local_amount,
+            "ai_only": true,
+        }));
+    }
+    let mut rem = worker.inventory()?.get(fuel).copied().unwrap_or(0);
+    let _ = tower_cnt;
+    if let Some(pc) = power_chest {
+        let for_power = if !has_boosters {
+            rem
+        } else if fuel == "rocket-fuel" {
+            // Isolated power loop (~74 MJ/°C) needs ~156 RF to reach 540°C + steam reserve
+            // (20 RF already placed directly into the 2 towers above).
+            ((rem * 25) / 100).clamp(60, 160).min(rem)
+        } else {
+            (rem / 2).max(1).min(rem)
+        };
+        if for_power > 0 {
+            let _ = worker.act("put", json!({
+                "position": character::point(pc),
+                "search_radius": 3.0,
+                "entity_name": "wooden-chest",
+                "slot": "chest",
+                "items": { fuel: for_power },
+            }));
+            buffered += for_power;
+            rem -= for_power;
+        }
+    }
+    // Reserve ~24 RF per remote pumpjack/relay outpost (enough to hold >120°C for 25+ min),
+    // keeping maximum fuel in the main bus / cryo-gap boosters so the whole production chain
+    // stays well above 30°C during cold-start.
+    let outpost_reserve = if rem > 0 && !outpost_chests.is_empty() && !bus_chests.is_empty() {
+        let per_out = if fuel == "rocket-fuel" { 24 } else { (rem / (outpost_chests.len() as i64 + bus_chests.len() as i64 * 2).max(1)).max(1) };
+        (per_out * outpost_chests.len() as i64).min(rem / 3)
+    } else {
+        0
+    };
+    let mut bus_budget = (rem - outpost_reserve).max(0);
+    if bus_budget > 0 && !bus_chests.is_empty() {
+        bus_chests.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        let n = bus_chests.len() as i64;
+        for (idx, pos) in bus_chests.iter().enumerate() {
+            let share = if idx + 1 == bus_chests.len() {
+                bus_budget
+            } else {
+                (bus_budget / (n - idx as i64)).max(1).min(bus_budget)
+            };
+            if share <= 0 {
+                break;
+            }
+            let _ = worker.act("put", json!({
+                "position": character::point(*pos),
+                "search_radius": 3.0,
+                "entity_name": "wooden-chest",
+                "slot": "chest",
+                "items": { fuel: share },
+            }));
+            buffered += share;
+            bus_budget -= share;
+            rem -= share;
+        }
+    }
+    if rem > 0 && !outpost_chests.is_empty() {
+        let n = outpost_chests.len() as i64;
+        for (idx, pos) in outpost_chests.iter().enumerate() {
+            let share = if idx + 1 == outpost_chests.len() {
+                rem
+            } else {
+                (rem / (n - idx as i64)).max(1).min(rem)
+            };
+            if share <= 0 {
+                break;
+            }
+            let _ = worker.act("put", json!({
+                "position": character::point(*pos),
+                "search_radius": 3.0,
+                "entity_name": "wooden-chest",
+                "slot": "chest",
+                "items": { fuel: share },
+            }));
+            buffered += share;
+            rem -= share;
+        }
+    }
+    Ok(json!({
+        "ok": true,
+        "agent": agent_id,
+        "fuel_source": "engineer_inventory",
+        "fuel": fuel,
+        "count": initial,
+        "buffered": buffered,
+    }))
+}
+
+/// Aquilo 低温产线首料导入（零作弊）：
+/// 1. 从着陆补给箱取真实 holmium-plate 投入锂低温厂；
+/// 2. 合法开采周边天然锂冰山（lithium-iceberg-big）获取真实 ice 与 lithium，投入融冰化工厂
+///    （让 24 块黑启动太阳能板在十几秒内融出首批水灌满热交换器）及氟酮厂。
+pub(crate) fn deliver_aquilo_starter_lithium(ctx: &LogisticsContext, plan: &crate::world::Plan) -> Result<Json> {
+    let Some(bus) = ctx.bus_state(None) else {
+        return Ok(json!({"ok": false, "reason": "no_bus"}));
+    };
+    let center = (bus.x0 as f64, bus.b as f64);
+    let agent_id = surface_agent_id(ctx);
+    let worker = Character::new(ctx, agent_id.clone(), 120.0);
+    worker.command("spawn", json!({
+        "surface": ctx.surface(),
+        "position": character::point(center),
+        "name": "Aquilo Kickstart Engineer",
+        "no_starter_kit": true,
+    }))?;
+    worker.idle()?;
+    let _ = worker.act("collect", json!({
+        "position": character::point((0.0, 0.0)),
+        "radius": 256.0,
+        "entity_names": ["steel-chest", "iron-chest", "cargo-landing-pad", "passive-provider-chest", "storage-chest"],
+        "slot": "chest",
+        "items": {"holmium-plate": 50, "lithium": 50},
+        "ai_only": false,
+    }));
+    let inv = worker.inventory()?;
+    let mut delivered_holmium = 0i64;
+    let holmium = inv.get("holmium-plate").copied().unwrap_or(0);
+    if holmium > 0 {
+        let lithium_mod = plan.steps.iter().find(|s| {
+            s.kind == "sa_cryo" && s.params.get("recipe").and_then(Json::as_str) == Some("lithium")
+        }).and_then(|s| s.module_id.as_deref()).and_then(|id| bus.module(id));
+        if let Some(m) = lithium_mod {
+            if let Some(plant) = m.entities.iter().find(|e| e.name == "cryogenic-plant") {
+                let n = holmium.min(50);
+                worker.act("put", json!({
+                    "position": character::point(plant.center()),
+                    "search_radius": 3.0,
+                    "entity_name": "cryogenic-plant",
+                    "slot": "input",
+                    "items": {"holmium-plate": n},
+                }))?;
+                delivered_holmium = n;
+            }
+        }
+    }
+    // Legally mine native Aquilo lithium-iceberg-big rocks to obtain real ice (to prime
+    // heating_tower_power's built-in black-start ice-melting -> 500°C steam turbines)
+    // and real lithium (native starter fluoroketone + lithium-plate without needing cheats).
+    let mut inv2 = worker.inventory()?;
+    let mut ice = inv2.get("ice").copied().unwrap_or(0);
+    let mut lithium = inv2.get("lithium").copied().unwrap_or(0);
+    if lithium < 18 {
+        let _ = worker.act("mine", json!({
+            "position": character::point(center),
+            "radius": 192.0,
+            "resource": "lithium-iceberg-big",
+            "until_item": "lithium",
+            "until_count": 18,
+            "count": 18,
+            "exclude_areas": ctx.zones()?.1,
+        }));
+        inv2 = worker.inventory()?;
+        ice = inv2.get("ice").copied().unwrap_or(0);
+        lithium = inv2.get("lithium").copied().unwrap_or(0);
+    }
+    if ice < 80 {
+        let _ = worker.act("mine", json!({
+            "position": character::point(center),
+            "radius": 192.0,
+            "resource": "lithium-iceberg-big",
+            "until_item": "ice",
+            "until_count": 80,
+            "count": 80,
+            "exclude_areas": ctx.zones()?.1,
+        }));
+        inv2 = worker.inventory()?;
+        ice = inv2.get("ice").copied().unwrap_or(0);
+        lithium = inv2.get("lithium").copied().unwrap_or(0);
+    }
+    let mut delivered_ice = 0i64;
+    if ice > 0 {
+        // First prime the power plant's built-in black-start ice-melting chemical-plant
+        // (heated directly by the 540°C power loop, plumbed directly into heat-exchangers).
+        let ht_step = plan
+            .steps
+            .iter()
+            .find(|s| s.kind == "heating_tower_power" && s.status == "done")
+            .cloned()
+            .or_else(|| {
+                super::district::store(ctx)
+                    .ok()
+                    .and_then(|st| st.plans(Some(&ctx.surface())).ok())
+                    .and_then(|plans| {
+                        plans
+                            .values()
+                            .filter(|rec| rec.plan.district_id == plan.district_id)
+                            .flat_map(|rec| rec.plan.steps.iter())
+                            .find(|s| s.kind == "heating_tower_power" && s.status == "done")
+                            .cloned()
+                    })
+            });
+        let power_plant_pos = ht_step
+            .and_then(|s| installed_layout(&s.kind, &json!(s.params), &ctx.data()).ok())
+            .and_then(|lay| {
+                lay.entities
+                    .iter()
+                    .find(|e| e.name == "chemical-plant")
+                    .map(|e| e.center())
+            });
+        let mut ice_rem = ice;
+        if let Some(pos) = power_plant_pos {
+            let n = ice_rem.min(80);
+            if n > 0 {
+                let _ = worker.act("put", json!({
+                    "position": character::point(pos),
+                    "search_radius": 3.0,
+                    "entity_name": "chemical-plant",
+                    "slot": "input",
+                    "items": {"ice": n},
+                }));
+                delivered_ice += n;
+                ice_rem -= n;
+            }
+        }
+        if ice_rem > 0 {
+            let water_mod = plan.steps.iter().find(|s| {
+                s.kind == "sa_chem_fluid" && s.params.get("recipe").and_then(Json::as_str) == Some("ice-melting")
+            }).and_then(|s| s.module_id.as_deref()).and_then(|id| bus.module(id));
+            if let Some(plant) = water_mod.and_then(|m| m.entities.iter().find(|e| e.name == "chemical-plant")) {
+                let n = ice_rem.min(40);
+                let _ = worker.act("put", json!({
+                    "position": character::point(plant.center()),
+                    "search_radius": 3.0,
+                    "entity_name": "chemical-plant",
+                    "slot": "input",
+                    "items": {"ice": n},
+                }));
+                delivered_ice += n;
+            }
+        }
+    }
+    let mut delivered_lithium = 0i64;
+    if lithium > 0 {
+        let fk_mod = plan.steps.iter().find(|s| {
+            s.kind == "sa_cryo" && s.params.get("recipe").and_then(Json::as_str) == Some("fluoroketone")
+        }).and_then(|s| s.module_id.as_deref()).and_then(|id| bus.module(id));
+        let furnace_mod = plan.steps.iter().find(|s| {
+            s.kind == "smelting" && s.params.get("product").and_then(Json::as_str) == Some("lithium-plate")
+        }).and_then(|s| s.module_id.as_deref()).and_then(|id| bus.module(id));
+        let for_fk = (lithium / 4).clamp(2, 6).min(lithium);
+        let for_furnace = (lithium - for_fk).max(0);
+        if for_fk > 0 {
+            if let Some(plant) = fk_mod.and_then(|m| m.entities.iter().find(|e| e.name == "cryogenic-plant")) {
+                let _ = worker.act("put", json!({
+                    "position": character::point(plant.center()),
+                    "search_radius": 3.0,
+                    "entity_name": "cryogenic-plant",
+                    "slot": "input",
+                    "items": {"lithium": for_fk},
+                }));
+                delivered_lithium += for_fk;
+            }
+        }
+        if for_furnace > 0 {
+            if let Some(furnace) = furnace_mod.and_then(|m| m.entities.iter().find(|e| e.name == "electric-furnace")) {
+                let _ = worker.act("put", json!({
+                    "position": character::point(furnace.center()),
+                    "search_radius": 3.0,
+                    "entity_name": "electric-furnace",
+                    "slot": "input",
+                    "items": {"lithium": for_furnace},
+                }));
+                delivered_lithium += for_furnace;
+            }
+        }
+    }
+    Ok(json!({
+        "ok": delivered_holmium > 0 || delivered_lithium > 0 || delivered_ice > 0,
+        "agent": agent_id,
+        "source": if delivered_holmium > 0 { "landing_supply+iceberg" } else { "lithium-iceberg-big" },
+        "holmium_plate": delivered_holmium,
+        "ice": delivered_ice,
+        "lithium": delivered_lithium,
+    }))
+}
+
+pub(super) fn installed_layout(kind: &str, params: &Json, data: &GameData) -> Result<Layout> {
+    let (x, y): Tile = serde_json::from_value(params["_at"].clone())?;
+    let layout = production::layout(kind, params, data)?;
+    if kind == "power" {
+        let rotation = params["_dir"].as_i64().unwrap_or(0) / 4;
+        let layout = layout.rotated(rotation)?;
+        let pump = layout.entities.iter().find(|entity| entity.name == "offshore-pump")
+            .ok_or_else(|| Error::Command("蒸汽电站布局缺少抽水泵".into()))?;
+        return Ok(layout.moved(x - pump.x, y - pump.y));
+    }
+    let (left, top, _, _) = layout.bbox();
+    Ok(layout.moved(x - left, y - top))
+}
+
+
+fn build_verified_rods(
+    ctx: &LogisticsContext,
+    candidates: Vec<crate::geometry::templates::base::Entity>,
+    mode: &str,
+    label: &str,
+) -> Result<()> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let surface = ctx.surface();
+    let check = ctx.bridge().call("check_placement", json!({
+        "surface": surface,
+        "mode": mode,
+        "entities": ctx.to_specs(&candidates),
+    }))?;
+    let mut bad = HashSet::new();
+    for conflict in check.list_of("conflicts") {
+        if let Some(i) = conflict["i"].as_u64().and_then(|v| v.checked_sub(1)) {
+            bad.insert(i as usize);
+        }
+    }
+    let ok_rods: Vec<_> = candidates
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, _)| !bad.contains(idx))
+        .map(|(_, e)| e)
+        .collect();
+    if ok_rods.is_empty() {
+        return Ok(());
+    }
+    let built = ctx.bridge().call("build", json!({
+        "entities": ctx.to_specs(&ok_rods),
+        "surface": surface,
+        "mode": mode,
+        "label": label,
+        "atomic": true,
+    }))?;
+    if built["accepted"] == true {
+        if let Some(job) = built["job"].as_i64() {
+            let status = ctx.wait_job(job, 60.0)?;
+            if status["state"] == "done" && ctx.store.is_some() {
+                let mut tx = WorldTransaction::new(label);
+                tx.upsert_assets = entities_to_asset_records(
+                    &entlikes(&ok_rods),
+                    "ai",
+                    &ctx.active_district_id(),
+                    label,
+                    label,
+                    false,
+                );
+                super::district::store(ctx)?.commit(&tx, Some(&surface))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn existing_fulgora_rods(ctx: &LogisticsContext) -> Result<Vec<((f64, f64), f64)>> {
+    let cov = ctx.bridge().call("lightning_coverage", json!({"surface": ctx.surface()}))?;
+    let mut out = Vec::new();
+    for a in cov.list_of("attractors") {
+        let name = a["name"].as_str().unwrap_or("");
+        let radius = match name {
+            "lightning-collector" => 30.0,
+            "lightning-rod" => 19.0,
+            _ => continue,
+        };
+        if let (Some(x), Some(y)) = (a["x"].as_f64(), a["y"].as_f64()) {
+            out.push(((x, y), radius));
+        }
+    }
+    Ok(out)
+}
+
+/// Shield a Fulgora bus footprint along its north and south edges before modules
+/// are built so lightning storms cannot destroy poles, belts, or fluid stubs.
+pub(super) fn shield_bus_lightning(ctx: &LogisticsContext, mode: &str) -> Result<()> {
+    if mode == "ghost" || crate::rules::surface_ctx::canonical_planet(&ctx.surface()) != "fulgora" {
+        return Ok(());
+    }
+    let data = ctx.data();
+    if !ctx.tech().entity_enabled("lightning-rod", &data) {
+        return Ok(());
+    }
+    let Some(bus) = ctx.bus_state(None) else {
+        return Ok(());
+    };
+    let mut rods = existing_fulgora_rods(ctx)?;
+    let x_start = bus.x0;
+    let x_end = bus.end_x.max(bus.x0 + 168);
+    let grid = ctx.scan_grid(x_start - 8, bus.b - 30, x_end + 12, bus.b + 30)?;
+    let (_, banned) = ctx.zones()?;
+    let mut taken: HashSet<Tile> = HashSet::new();
+    let mut planned = Vec::new();
+    let mut xs: Vec<i64> = (x_start..=x_end).step_by(12).collect();
+    if xs.last().copied() != Some(x_end) {
+        xs.push(x_end);
+    }
+    let rows: [&[i64]; 2] = [
+        &[bus.b - 23, bus.b - 24, bus.b - 25],
+        &[bus.b + 25, bus.b + 24, bus.b + 26],
+    ];
+    for &x in &xs {
+        for &y_opts in &rows {
+            let target = (x as f64 + 0.5, y_opts[0] as f64 + 0.5);
+            if rods.iter().any(|&(pos, _)| dist_f(pos, target) <= 11.0) {
+                continue;
+            }
+            let mut placed = None;
+            'spot: for &ty in y_opts {
+                for dx in [0, 1, -1, 2, -2, 3, -3] {
+                    let tx = x + dx;
+                    // Keep the scrap recycler south inlet approach clear.
+                    if (tx - (bus.x0 + 4)).abs() <= 1 && (ty - (bus.b + 22)).abs() <= 1 {
+                        continue;
+                    }
+                    let tile = (tx, ty);
+                    if taken.contains(&tile)
+                        || !crate::perception::scanner::is_site_free_ch(grid.at(tile))
+                        || crate::logistics::base::is_tile_in_boxes(tile, &banned)
+                    {
+                        continue;
+                    }
+                    placed = Some(tile);
+                    break 'spot;
+                }
+            }
+            if let Some((tx, ty)) = placed {
+                let ent = crate::geometry::templates::base::make(
+                    &data,
+                    "lightning-rod",
+                    tx,
+                    ty,
+                    crate::geometry::templates::base::N,
+                )?;
+                taken.insert((tx, ty));
+                rods.push(((tx as f64 + 0.5, ty as f64 + 0.5), 22.0));
+                planned.push(ent);
+            }
+        }
+    }
+    build_verified_rods(ctx, planned, mode, "fulgora-bus-shield")
+}
+
+/// Protect a specific set of Fulgora tiles (e.g. newly built mines, belts,
+/// pipes, pumps, or power relays) with nearby 1x1 lightning rods so every tile
+/// stays well inside Factorio's 25-tile lightning-rod protection radius.
+pub(super) fn shield_tiles_lightning(
+    ctx: &LogisticsContext,
+    tiles: &[Tile],
+    mode: &str,
+    avoid_future_bus: bool,
+) -> Result<()> {
+    if mode == "ghost"
+        || tiles.is_empty()
+        || crate::rules::surface_ctx::canonical_planet(&ctx.surface()) != "fulgora"
+    {
+        return Ok(());
+    }
+    let data = ctx.data();
+    if !ctx.tech().entity_enabled("lightning-rod", &data) {
+        return Ok(());
+    }
+    let (_, banned) = ctx.zones()?;
+    let bus_keepout = if avoid_future_bus {
+        ctx.bus_state(None).map(|bus| {
+            crate::core::BoxI::new(bus.x0, bus.b - 22, bus.end_x.max(bus.x0 + 180), bus.b + 22)
+        })
+    } else {
+        None
+    };
+    let mut taken: HashSet<Tile> = tiles.iter().copied().collect();
+    for _pass in 0..2 {
+        let mut rods = existing_fulgora_rods(ctx)?;
+        let mut exposed: Vec<(f64, f64)> = tiles
+            .iter()
+            .map(|&(x, y)| (x as f64 + 0.5, y as f64 + 0.5))
+            .filter(|&pt| rods.iter().all(|&(pos, rad)| dist_f(pos, pt) > rad))
+            .collect();
+        if exposed.is_empty() {
+            return Ok(());
+        }
+        let mut planned = Vec::new();
+        while let Some(pt) = exposed.first().copied() {
+            let (cx, cy) = (pt.0.floor() as i64, pt.1.floor() as i64);
+            let grid = ctx.scan_grid(cx - 12, cy - 12, cx + 13, cy + 13)?;
+            let mut best: Option<(usize, i64, Tile)> = None;
+            for r in 1..=10_i64 {
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        if dx.abs().max(dy.abs()) != r {
+                            continue;
+                        }
+                        let tile = (cx + dx, cy + dy);
+                        if taken.contains(&tile)
+                            || !crate::perception::scanner::is_site_free_ch(grid.at(tile))
+                            || crate::logistics::base::is_tile_in_boxes(tile, &banned)
+                            || bus_keepout.is_some_and(|b| b.contains_tile(tile))
+                        {
+                            continue;
+                        }
+                        let center = (tile.0 as f64 + 0.5, tile.1 as f64 + 0.5);
+                        let cov_n = exposed.iter().filter(|&&q| dist_f(center, q) <= 18.0).count();
+                        let d2 = dx * dx + dy * dy;
+                        if best.is_none_or(|(bc, bd, _)| cov_n > bc || (cov_n == bc && d2 < bd)) {
+                            best = Some((cov_n, d2, tile));
+                        }
+                    }
+                }
+                if best.is_some() && r >= 4 {
+                    break;
+                }
+            }
+            let Some((_, _, (tx, ty))) = best else {
+                exposed.remove(0);
+                continue;
+            };
+            let ent = crate::geometry::templates::base::make(
+                &data,
+                "lightning-rod",
+                tx,
+                ty,
+                crate::geometry::templates::base::N,
+            )?;
+            let center = (tx as f64 + 0.5, ty as f64 + 0.5);
+            taken.insert((tx, ty));
+            rods.push((center, 19.0));
+            planned.push(ent);
+            exposed.retain(|&q| dist_f(center, q) > 18.0);
+            if planned.len() >= 48 {
+                break;
+            }
+        }
+        if planned.is_empty() {
+            break;
+        }
+        build_verified_rods(ctx, planned, mode, "fulgora-shield")?;
+    }
+    Ok(())
+}
+
+/// Shield all logistics supply records (mines, belts, pipes, pumps) and AI assets
+/// for the active Fulgora district that lie outside existing lightning-rod coverage.
+pub(crate) fn shield_fulgora_logistics(
+    ctx: &LogisticsContext,
+    mode: &str,
+    avoid_future_bus: bool,
+) -> Result<()> {
+    if mode == "ghost" || crate::rules::surface_ctx::canonical_planet(&ctx.surface()) != "fulgora" {
+        return Ok(());
+    }
+    let mut tiles: Vec<Tile> = Vec::new();
+    if let Ok(sup) = crate::logistics::mining::Supplier::new(ctx.clone()) {
+        for rec in sup.recs.values() {
+            for e in &rec.entities {
+                tiles.push(e.tile());
+            }
+        }
+    }
+    if !avoid_future_bus {
+        if let Some(extra) = ctx.with_snap(|snap| {
+            snap.assets
+                .assets
+                .values()
+                .filter(|a| a.owner == "ai" && a.name != "lightning-rod" && a.name != "lightning-collector")
+                .map(|a| (a.x, a.y))
+                .collect::<Vec<_>>()
+        }) {
+            tiles.extend(extra);
+        }
+    }
+    tiles.sort_unstable();
+    tiles.dedup();
+    shield_tiles_lightning(ctx, &tiles, mode, avoid_future_bus)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::Settings;
+    use crate::core::rcon::Bridge;
+    use crate::perception::scanner::PerceptionEngine;
+    use crate::rules::tech::TechState;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, RwLock};
+
+    struct RelayMockBridge {
+        surface: String,
+        tiles: HashMap<Tile, char>,
+        /// Hidden placement conflicts (not visible in scan_area, only in check_placement/build).
+        hidden_conflicts: HashSet<Tile>,
+        initial_networks: Json,
+        built: Mutex<Vec<Json>>,
+        check_calls: Mutex<usize>,
+    }
+
+    impl RelayMockBridge {
+        fn new(
+            tiles: HashMap<Tile, char>,
+            hidden_conflicts: HashSet<Tile>,
+            initial_networks: Json,
+        ) -> Self {
+            Self {
+                surface: "gleba".into(),
+                tiles,
+                hidden_conflicts,
+                initial_networks,
+                built: Mutex::new(Vec::new()),
+                check_calls: Mutex::new(0),
+            }
+        }
+    }
+
+    impl Bridge for RelayMockBridge {
+        fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+            match cmd {
+                "generate_chunks" => Ok(json!({"missing": 0, "chunks": 1})),
+                "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                "get_config" => Ok(json!({"human_margin": 2, "build_mode": "instant", "free_materials": false})),
+                "scan_area" => {
+                    let area = args["area"].as_array().unwrap();
+                    let x0 = area[0][0].as_i64().unwrap();
+                    let y0 = area[0][1].as_i64().unwrap();
+                    let x1 = area[1][0].as_i64().unwrap();
+                    let y1 = area[1][1].as_i64().unwrap();
+                    let mut rows = Vec::with_capacity((y1 - y0) as usize);
+                    for y in y0..y1 {
+                        let mut line = String::with_capacity((x1 - x0) as usize);
+                        for x in x0..x1 {
+                            line.push(*self.tiles.get(&(x, y)).unwrap_or(&'.'));
+                        }
+                        rows.push(json!(line));
+                    }
+                    Ok(json!({"surface": self.surface, "x0": x0, "y0": y0, "w": x1 - x0, "h": y1 - y0, "rows": rows, "belts": []}))
+                }
+                "check_placement" => {
+                    *self.check_calls.lock().unwrap() += 1;
+                    let entities = args["entities"].as_array().cloned().unwrap_or_default();
+                    let mut conflicts = Vec::new();
+                    for (idx, spec) in entities.iter().enumerate() {
+                        let name = spec["n"].as_str().or_else(|| spec["name"].as_str()).unwrap_or("");
+                        let x = spec["x"].as_f64().unwrap();
+                        let y = spec["y"].as_f64().unwrap();
+                        let big = matches!(name, "big-electric-pole" | "substation");
+                        let footprint: Vec<Tile> = if big {
+                            let cx = x.round() as i64;
+                            let cy = y.round() as i64;
+                            vec![(cx - 1, cy - 1), (cx, cy - 1), (cx - 1, cy), (cx, cy)]
+                        } else {
+                            vec![(x.floor() as i64, y.floor() as i64)]
+                        };
+                        if footprint.iter().any(|t| self.hidden_conflicts.contains(t) || self.tiles.get(t) == Some(&'W')) {
+                            conflicts.push(json!({"i": idx + 1, "name": name, "x": x, "y": y, "reason": "blocked"}));
+                        }
+                    }
+                    Ok(json!({
+                        "preflight": {"ok": entities.len() - conflicts.len(), "conflict": conflicts.len()},
+                        "conflicts": conflicts,
+                    }))
+                }
+                "build" => {
+                    let entities = args["entities"].as_array().cloned().unwrap_or_default();
+                    self.built.lock().unwrap().extend(entities);
+                    Ok(json!({"accepted": true, "job": 901}))
+                }
+                "job_status" => Ok(json!({"id": 901, "state": "done"})),
+                "pole_networks" => {
+                    let built = self.built.lock().unwrap();
+                    if built.is_empty() {
+                        Ok(self.initial_networks.clone())
+                    } else {
+                        // Simulate all poles merged into powered network 107 once built.
+                        let mut merged_poles = Vec::new();
+                        for net in self.initial_networks.list_of("networks") {
+                            merged_poles.extend(net.list_of("poles").iter().cloned());
+                        }
+                        for spec in built.iter() {
+                            merged_poles.push(json!([spec["x"], spec["y"]]));
+                        }
+                        Ok(json!({"networks": [{
+                            "id": 107, "poles": merged_poles, "gen_ready": 43, "consumers": 34, "starved": 0
+                        }]}))
+                    }
+                }
+                other => Err(Error::Command(format!("unexpected mock call: {other}"))),
+            }
+        }
+    }
+
+    fn mock_ctx(bridge: Arc<RelayMockBridge>, tech: TechState) -> LogisticsContext {
+        let mut settings = Settings::default();
+        settings.surface = "gleba".into();
+        let settings = Arc::new(RwLock::new(settings));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge,
+            Some(crate::rules::gamedata::bundled_space_age()),
+            Some(tech),
+        ));
+        LogisticsContext::new(settings, perception, None, None, None)
+    }
+
+    #[test]
+    fn overloaded_grid_can_link_to_a_different_healthy_generator_network() {
+        let main = json!({"id":1,"gen_ready":2,"starved":55});
+        let steam = json!({"id":50,"gen_ready":40,"starved":0});
+        let other_shortage = json!({"id":7,"gen_ready":4,"starved":2});
+        let no_generation = json!({"id":8,"gen_ready":0,"starved":3});
+        assert!(can_support_grid(&main, &steam));
+        assert!(!can_support_grid(&main, &main));
+        assert!(!can_support_grid(&main, &other_shortage));
+        assert!(!can_support_grid(&main, &no_generation));
+        assert!(can_support_grid(&no_generation, &main));
+    }
+
+    #[test]
+    fn steam_repair_and_refueling_keep_the_recorded_shoreline_anchor() {
+        let data = crate::rules::gamedata::bundled_space_age();
+        for direction in [0, 4, 8, 12] {
+            let layout = installed_layout("power", &json!({
+                "boilers":2,"fuel":"coal","belt":"transport-belt","pole":"small-electric-pole",
+                "inserter":"burner-inserter","_at":[1456,622],"_dir":direction
+            }), &data).unwrap();
+            let pump = layout.entities.iter().find(|e| e.name == "offshore-pump").unwrap();
+            assert_eq!(pump.tile(), (1456, 622));
+            assert_eq!(pump.d, direction);
+            let fuel = layout.ports.iter().find(|p| p.name == "fuel").unwrap();
+            assert_eq!(fuel.d, (12 + direction) % 16);
+            assert!(!layout.occupied(fuel.outside()));
+        }
+    }
+
+    #[test]
+    fn plan_grid_relay_avoids_preflight_conflicts_and_links_r10_endpoints() {
+        // Hidden preflight conflicts along x = -16..-14 at y = 0..10 (simulating unmapped edge blockers).
+        let mut hidden = HashSet::new();
+        for x in -17..=-13 {
+            for y in 0..=10 {
+                hidden.insert((x, y));
+            }
+        }
+        let nets = json!({"networks": [
+            {"id": 108, "poles": [[-14.5, 23.5]], "gen_ready": 0, "consumers": 34, "starved": 34},
+            {"id": 107, "poles": [[-16.0, -18.0]], "gen_ready": 43, "consumers": 0, "starved": 0}
+        ]});
+        let bridge = Arc::new(RelayMockBridge::new(HashMap::new(), hidden.clone(), nets));
+        let ctx = mock_ctx(bridge.clone(), TechState::everything());
+        let res = link(&ctx, "instant", 400.0, false, true).unwrap();
+        assert_eq!(res["ok"], true, "link result: {res}");
+        assert_eq!(res["links"][0]["state"], "done");
+        assert_eq!(res["links"][0]["observed_power_network"], 107);
+        assert!(*bridge.check_calls.lock().unwrap() >= 2, "expected conflict retry");
+        let built = bridge.built.lock().unwrap();
+        assert!(!built.is_empty());
+        for spec in built.iter() {
+            let t = (spec["x"].as_f64().unwrap().floor() as i64, spec["y"].as_f64().unwrap().floor() as i64);
+            assert!(!hidden.contains(&t), "placed pole on hidden conflict tile {t:?}");
+        }
+    }
+
+    #[test]
+    fn link_falls_back_to_big_electric_pole_across_gleba_wetland() {
+        // 16-tile wetland barrier blocks small-electric-pole (7.5) and medium-electric-pole (9.0),
+        // requiring automatic fallback to unlocked big-electric-pole (32.0).
+        let mut tiles = HashMap::new();
+        for x in -150..=150 {
+            for y in 6..22 {
+                tiles.insert((x, y), 'W');
+            }
+        }
+        let nets = json!({"networks": [
+            {"id": 201, "poles": [[0.5, 0.5]], "gen_ready": 0, "consumers": 5, "starved": 5},
+            {"id": 202, "poles": [[0.5, 28.5]], "gen_ready": 10, "consumers": 0, "starved": 0}
+        ]});
+        let bridge = Arc::new(RelayMockBridge::new(tiles, HashSet::new(), nets));
+        let ctx = mock_ctx(bridge.clone(), TechState::everything());
+        let res = link(&ctx, "instant", 400.0, false, true).unwrap();
+        assert_eq!(res["ok"], true, "wetland link result: {res}");
+        assert_eq!(res["links"][0]["pole"], "big-electric-pole");
+        assert_eq!(res["links"][0]["state"], "done");
+        assert_eq!(res["links"][0]["observed_power_network"], 107);
+    }
+
+    #[test]
+    fn link_falls_back_to_alternate_pole_pair_when_nearest_pair_is_walled_off() {
+        // Box in the nearest pole (0.5, 0.5) with a huge wall of water so no pole can connect to it,
+        // while a second pole (40.5, 0.5) on the same starved network has a clear path.
+        let mut tiles = HashMap::new();
+        for x in -15..=15 {
+            for y in -15..=15 {
+                tiles.insert((x, y), 'W');
+            }
+        }
+        let nets = json!({"networks": [
+            {"id": 301, "poles": [[0.5, 0.5], [40.5, 0.5]], "gen_ready": 0, "consumers": 5, "starved": 5},
+            {"id": 302, "poles": [[0.5, 20.5], [40.5, 20.5]], "gen_ready": 10, "consumers": 0, "starved": 0}
+        ]});
+        let mut tech = TechState::default();
+        tech.enabled.insert("small-electric-pole".into());
+        let bridge = Arc::new(RelayMockBridge::new(tiles, HashSet::new(), nets));
+        let ctx = mock_ctx(bridge, tech);
+        let res = link(&ctx, "instant", 400.0, false, true).unwrap();
+        assert_eq!(res["ok"], true, "alternate pair link result: {res}");
+        assert_eq!(res["links"][0]["state"], "done");
+        assert_eq!(res["links"][0]["from"], json!([40.5, 0.5]));
+    }
+
+    #[test]
+    fn surface_agent_id_isolates_non_nauvis_planets_from_nauvis_main() {
+        for (surf, expected) in [
+            ("nauvis", "main"),
+            ("aquilo", "main-aquilo"),
+            ("gleba", "main-gleba"),
+            ("fulgora", "main-fulgora"),
+            ("vulcanus", "main-vulcanus"),
+        ] {
+            let bridge = Arc::new(RelayMockBridge::new(HashMap::new(), HashSet::new(), json!({"networks": []})));
+            let settings = Arc::new(RwLock::new(Settings {
+                surface: surf.into(),
+                ..Settings::default()
+            }));
+            let perception = Arc::new(PerceptionEngine::new(
+                settings.clone(),
+                bridge,
+                Some(crate::rules::gamedata::bundled_space_age()),
+                Some(TechState::everything()),
+            ));
+            let ctx = LogisticsContext::new(settings, perception, None, None, None);
+            assert_eq!(surface_agent_id(&ctx), expected, "surface={surf}");
+        }
+    }
+
+    #[test]
+    fn aquilo_kickstart_and_starter_lithium_do_not_collide_with_existing_nauvis_main() {
+        struct CrossSurfaceAgentBridge {
+            agents: Mutex<HashMap<String, String>>,
+            spawns: Mutex<Vec<(String, String, bool)>>,
+            inv: Mutex<HashMap<String, i64>>,
+        }
+
+        impl Bridge for CrossSurfaceAgentBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "get_config" => Ok(json!({"human_margin": 2, "build_mode": "instant", "allow_cheats": false, "free_materials": false})),
+                    "control_agent" => {
+                        let id = args["id"].as_str().unwrap_or("main").to_string();
+                        let action = args["action"].as_str().unwrap_or("");
+                        let params = &args["params"];
+                        match action {
+                            "spawn" => {
+                                let surf = params["surface"].as_str().unwrap_or("nauvis").to_string();
+                                let no_kit = params["no_starter_kit"].as_bool().unwrap_or(false);
+                                let mut agents = self.agents.lock().unwrap();
+                                if let Some(old_surf) = agents.get(&id) {
+                                    if old_surf != &surf {
+                                        return Err(Error::Command(format!(
+                                            "AI 工程师 {id} 已存在于地表 {old_surf}，不能跨地表复用同一 ID"
+                                        )));
+                                    }
+                                } else {
+                                    agents.insert(id.clone(), surf.clone());
+                                }
+                                self.spawns.lock().unwrap().push((id, surf.clone(), no_kit));
+                                Ok(json!({"ok": true, "surface": surf, "starter_kit_given": false}))
+                            }
+                            "status" => {
+                                let surf = self.agents.lock().unwrap().get(&id).cloned().unwrap_or_default();
+                                Ok(json!({"alive": true, "surface": surf, "state": "IDLE", "queue": 0, "task": null}))
+                            }
+                            "inventory" => {
+                                let items: serde_json::Map<String, Json> = self
+                                    .inv
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .filter(|(_, &n)| n > 0)
+                                    .map(|(k, &v)| (k.clone(), json!(v)))
+                                    .collect();
+                                Ok(json!({"items": items}))
+                            }
+                            "collect" => {
+                                if params["items"].get("rocket-fuel").is_some() {
+                                    *self.inv.lock().unwrap().entry("rocket-fuel".into()).or_default() += 120;
+                                }
+                                Ok(json!({"ok": true}))
+                            }
+                            "mine" => {
+                                if let Some(item) = params["until_item"].as_str() {
+                                    let count = params["until_count"].as_i64().unwrap_or(1);
+                                    *self.inv.lock().unwrap().entry(item.into()).or_default() += count;
+                                }
+                                Ok(json!({"ok": true}))
+                            }
+                            "refuel" => {
+                                if let Some(fuel) = params["fuel"].as_str() {
+                                    let amt = params["amount"].as_i64().unwrap_or(0);
+                                    let mut inv = self.inv.lock().unwrap();
+                                    let cur = inv.entry(fuel.into()).or_default();
+                                    *cur = (*cur - amt).max(0);
+                                }
+                                Ok(json!({"ok": true}))
+                            }
+                            "put" => {
+                                if let Some(obj) = params["items"].as_object() {
+                                    let mut inv = self.inv.lock().unwrap();
+                                    for (k, v) in obj {
+                                        let cur = inv.entry(k.clone()).or_default();
+                                        *cur = (*cur - v.as_i64().unwrap_or(0)).max(0);
+                                    }
+                                }
+                                Ok(json!({"ok": true}))
+                            }
+                            other => Err(Error::Command(format!("unexpected control_agent action: {other}"))),
+                        }
+                    }
+                    other => Err(Error::Command(format!("unexpected mock call: {other}"))),
+                }
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "fai-r3-aquilo-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = crate::world::WorldStore::new(&tmp, "aquilo");
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut bus_state = crate::geometry::bus_layout::BusState::new(0, 0);
+        let fk_ent = crate::geometry::templates::base::make(&data, "cryogenic-plant", 20, 10, 0).unwrap();
+        let mut fur_ent = crate::geometry::templates::base::make(&data, "electric-furnace", 30, 10, 0).unwrap();
+        fur_ent.recipe = Some("lithium-plate".into());
+        bus_state.modules.push(crate::geometry::bus_layout::ModuleRec {
+            id: "m-fk".into(),
+            name: "fk".into(),
+            kind: "sa_cryo".into(),
+            x: 20,
+            y: 10,
+            width: 5,
+            height: 5,
+            entities: vec![fk_ent],
+            ports: vec![],
+            external: vec![],
+            warnings: vec![],
+            info: Default::default(),
+        });
+        bus_state.modules.push(crate::geometry::bus_layout::ModuleRec {
+            id: "m-fur".into(),
+            name: "fur".into(),
+            kind: "smelting".into(),
+            x: 30,
+            y: 10,
+            width: 3,
+            height: 3,
+            entities: vec![fur_ent],
+            ports: vec![],
+            external: vec![],
+            warnings: vec![],
+            info: Default::default(),
+        });
+        let mut init_tx = WorldTransaction::new("seed-aquilo-bus");
+        init_tx.set_active_district = Some("bus-aquilo".into());
+        init_tx.district_data_updates.insert(
+            "bus-aquilo".into(),
+            json!({"bus_state": serde_json::to_value(&bus_state).unwrap()}),
+        );
+        store.commit(&init_tx, Some("aquilo")).unwrap();
+
+        let bridge = Arc::new(CrossSurfaceAgentBridge {
+            agents: Mutex::new(HashMap::from([("main".into(), "nauvis".into())])),
+            spawns: Mutex::new(Vec::new()),
+            inv: Mutex::new(HashMap::new()),
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "aquilo".into(),
+            agent_id: "main".into(),
+            ..Settings::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(data),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, Some(store), Some("bus-aquilo".into()), None);
+
+        let mut ht_step = PlanStep::new("s10-heating_tower_power", "heating_tower_power", "Aquilo HT");
+        ht_step.status = "done".into();
+        ht_step.params = crate::execution::district::map(json!({
+            "target_mw": 9.6,
+            "aquilo_heat": true,
+            "use_collector": false,
+            "fuel_item": "solid-fuel",
+            "long_inserter": null,
+            "acid_steam_engine": false,
+            "acid_startup_solar": false,
+            "tiers": {"belt": "fast-transport-belt", "inserter": "inserter", "pole": "small-electric-pole"},
+            "_at": [-40, 10]
+        }));
+        let mut fk_step = PlanStep::new("s7-fluoroketone-hot", "sa_cryo", "fk");
+        fk_step.module_id = Some("m-fk".into());
+        fk_step.params = crate::execution::district::map(json!({"recipe": "fluoroketone"}));
+        let mut fur_step = PlanStep::new("s5-lithium-plate", "smelting", "lp");
+        fur_step.module_id = Some("m-fur".into());
+        fur_step.params = crate::execution::district::map(json!({"product": "lithium-plate"}));
+        let mut plan = crate::world::Plan::new("p1", "cryogenic-science-pack", 0.05);
+        plan.steps = vec![ht_step.clone(), fk_step, fur_step];
+
+        let ks = kickstart(&ctx, &ht_step, "instant").expect("Aquilo kickstart must not collide with Nauvis main");
+        assert_eq!(ks["ok"], true, "kickstart result: {ks}");
+        assert_eq!(ks["agent"], "main-aquilo");
+
+        let li = deliver_aquilo_starter_lithium(&ctx, &plan)
+            .expect("Aquilo starter lithium must not collide with Nauvis main");
+        assert_eq!(li["ok"], true, "starter lithium result: {li}");
+        assert_eq!(li["agent"], "main-aquilo");
+
+        let agents = bridge.agents.lock().unwrap();
+        assert_eq!(agents.get("main").map(String::as_str), Some("nauvis"));
+        assert_eq!(agents.get("main-aquilo").map(String::as_str), Some("aquilo"));
+        let spawns = bridge.spawns.lock().unwrap();
+        assert_eq!(spawns.len(), 2);
+        for (id, surf, no_kit) in spawns.iter() {
+            assert_eq!(id, "main-aquilo");
+            assert_eq!(surf, "aquilo");
+            assert!(*no_kit, "Aquilo spawn must set no_starter_kit=true");
+        }
+        let inv = bridge.inv.lock().unwrap();
+        assert_eq!(inv.get("pistol").copied().unwrap_or(0), 0);
+        assert_eq!(inv.get("firearm-magazine").copied().unwrap_or(0), 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn link_anchors_links_unbootstrapped_generator_grid_and_commits_assets() {
+        use crate::world::WorldStore;
+        struct SyncPowerBridge {
+            networks: Mutex<Json>,
+            build_calls: Mutex<usize>,
+            built_poles: Mutex<usize>,
+        }
+        impl Bridge for SyncPowerBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "generate_chunks" => Ok(json!({"missing": 0, "chunks": 1})),
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "get_config" => Ok(json!({"human_margin": 2, "build_mode": "instant", "free_materials": false})),
+                    "pole_networks" => Ok(self.networks.lock().unwrap().clone()),
+                    "scan_area" => {
+                        let area = args["area"].as_array().unwrap();
+                        let x0 = area[0][0].as_i64().unwrap();
+                        let y0 = area[0][1].as_i64().unwrap();
+                        let x1 = area[1][0].as_i64().unwrap();
+                        let y1 = area[1][1].as_i64().unwrap();
+                        let rows = vec![json!(".".repeat((x1 - x0) as usize)); (y1 - y0) as usize];
+                        Ok(json!({
+                            "surface": "nauvis",
+                            "x0": x0, "y0": y0, "w": x1 - x0, "h": y1 - y0,
+                            "rows": rows, "belts": []
+                        }))
+                    }
+                    "check_placement" => Ok(json!({"preflight": {"conflict": 0, "exists": 0}, "conflicts": []})),
+                    "build" => {
+                        *self.build_calls.lock().unwrap() += 1;
+                        *self.built_poles.lock().unwrap() +=
+                            args["entities"].as_array().map(Vec::len).unwrap_or(0);
+                        *self.networks.lock().unwrap() = json!({
+                            "networks": [
+                                {"id": 1, "poles": [[0.5, 0.5], [18.5, 0.5]], "gen_ready": 8, "gen_total": 10, "consumers": 23, "starved": 0}
+                            ]
+                        });
+                        Ok(json!({"accepted": true, "job": 501}))
+                    }
+                    "job_status" => Ok(json!({"id": 501, "state": "done", "label": "grid-link:2:1"})),
+                    other => Err(Error::Command(format!("unexpected cmd {other}"))),
+                }
+            }
+        }
+
+        // Unbootstrapped gas-sink grid: has its own steam engines (gen_total=2)
+        // but gen_ready=0 and starved=0 on placement tick.
+        let unpowered = json!({
+            "networks": [
+                {"id": 1, "poles": [[0.5, 0.5]], "gen_ready": 8, "gen_total": 8, "consumers": 20, "starved": 0},
+                {"id": 2, "poles": [[18.5, 0.5]], "gen_ready": 0, "gen_total": 2, "consumers": 3, "starved": 0}
+            ]
+        });
+        let bridge = Arc::new(SyncPowerBridge {
+            networks: Mutex::new(unpowered),
+            build_calls: Mutex::new(0),
+            built_poles: Mutex::new(0),
+        });
+        let tmp = std::env::temp_dir().join(format!(
+            "fai-power-sync-assets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = WorldStore::new(&tmp, "nauvis");
+        let data = crate::rules::gamedata::bundled_space_age();
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "nauvis".into(),
+            ..Settings::default()
+        }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(data),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store.clone()),
+            Some("bus-nauvis-orbit".into()),
+            None,
+        );
+
+        assert_eq!(anchors_power_status(&ctx, &[(18, 0)]).unwrap(), AnchorPowerStatus::Unpowered);
+        assert_eq!(anchors_power_status(&ctx, &[(99, 99)]).unwrap(), AnchorPowerStatus::MissingPoles);
+
+        // Inside deferred scope, link_anchors must not submit any build.
+        {
+            let _defer = enter_deferred_link_scope();
+            let skipped = link_anchors(&ctx, "instant", 120.0, &[(18, 0)]).unwrap();
+            assert_eq!(skipped["deferred"], true);
+            assert_eq!(*bridge.build_calls.lock().unwrap(), 0);
+        }
+
+        // Synchronous link_anchors links the unbootstrapped grid and commits grid_link assets.
+        let linked = link_anchors(&ctx, "instant", 120.0, &[(18, 0)]).unwrap();
+        assert_eq!(linked["ok"], true);
+        assert_eq!(*bridge.build_calls.lock().unwrap(), 1);
+        let built_poles = *bridge.built_poles.lock().unwrap();
+        assert!(built_poles > 0);
+        let snap = store.snapshot(Some("nauvis")).unwrap();
+        let grid_assets: Vec<_> = snap
+            .assets
+            .assets
+            .values()
+            .filter(|a| a.module_id == "grid-link:2:1")
+            .collect();
+        assert_eq!(grid_assets.len(), built_poles);
+        assert!(grid_assets.iter().all(|a| a.owner == "ai" && a.district_id == "bus-nauvis-orbit"));
+        assert_eq!(anchors_power_status(&ctx, &[(18, 0)]).unwrap(), AnchorPowerStatus::Powered);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn merge_generator_grids_unifies_new_steam_plant_with_idle_main_grid() {
+        use crate::world::WorldStore;
+        // Main Nauvis grid (net 1) is idle (`starved == 0`, `gen_ready == 14`) while newly built
+        // Stage 11 steam plant (net 2) sits 24 tiles away (`starved == 0`, `gen_ready == 40`).
+        // Standard `power::link` skips both; `merge_generator_grids` must bridge them into 1 grid.
+        let tmp = std::env::temp_dir().join(format!(
+            "fai-power-merge-idle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = WorldStore::new(&tmp, "nauvis");
+        let data = crate::rules::gamedata::bundled_space_age();
+        let mut bus = crate::geometry::bus_layout::BusManager::create(
+            0, 0, &[], "transport-belt", 6, 4, "small-electric-pole",
+            &indexmap::IndexMap::new(), data.clone(), true,
+        ).unwrap();
+        bus.state.poles.push(crate::geometry::templates::base::make(&data, "small-electric-pole", 4, 4, 0).unwrap());
+        let mut init_tx = WorldTransaction::new("seed-bus");
+        init_tx.district_data_updates.insert(
+            "bus-main".into(),
+            json!({"bus_state": bus.to_value()}),
+        );
+        store.commit(&init_tx, Some("nauvis")).unwrap();
+
+        let bus_pole = bus.full_layout().unwrap().entities.into_iter()
+            .find(|e| data.poles.contains_key(&e.name))
+            .expect("bus has pole");
+        // Put net 1 pole on the actual bus pole tile so district_pole_anchors matches net 1.
+        let (bx, by) = bus_pole.center();
+        let nets = json!({
+            "networks": [
+                {"id": 1, "poles": [[bx, by]], "gen_ready": 14, "consumers": 200, "starved": 0},
+                {"id": 2, "poles": [[bx + 24.0, by]], "gen_ready": 40, "consumers": 10, "starved": 0}
+            ]
+        });
+        let bridge = Arc::new(RelayMockBridge::new(HashMap::new(), HashSet::new(), nets));
+        let settings = Arc::new(RwLock::new(Settings { surface: "nauvis".into(), ..Settings::default() }));
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge.clone(),
+            Some(data),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(settings, perception, Some(store), Some("bus-nauvis-late-science".into()), None);
+
+        let standard = link(&ctx, "instant", 400.0, false, true).unwrap();
+        assert!(standard.list_of("links").is_empty(), "idle grids are untouched by standard link");
+
+        let gen_anchor = ((bx + 24.0).floor() as i64, by.floor() as i64);
+        let merged = merge_generator_grids(&ctx, "instant", 512.0, &[gen_anchor]).unwrap();
+        assert_eq!(merged["ok"], true, "merge failed: {merged}");
+        assert_eq!(merged["power_state"], "merged");
+        assert_eq!(merged.list_of("links").len(), 1);
+        assert_eq!(merged["links"][0]["state"], "done");
+        assert!(!bridge.built.lock().unwrap().is_empty(), "must place relay poles to unify idle grids");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

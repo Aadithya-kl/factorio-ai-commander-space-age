@@ -1,0 +1,2917 @@
+{
+ "server_name": "factorio-ai-commander",
+ "tools": [
+  {
+   "name": "satisfy_research_trigger",
+   "description": "零作弊完成或核验全 4 类触发式科技：1) 非资源 mine-entity（建筑机器人拆除岩石/遗迹/树/冰山）；2) 资源类 mine-entity（核验采矿机/抽油机运行或在施工网库存就绪时仅放虚影）；3) build-entity（只放虚影由机器人或平台枢纽建造，绝不 create_entity 直建）；4) craft-item（核对机器运行与数量门槛，如 nutrients 10/500、bioflux 1/25/100、holmium-plate 50）。",
+   "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "tech"
+    ],
+    "properties": {
+     "tech": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     },
+     "radius": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 768,
+      "default": 384
+     },
+     "wait_s": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 120,
+      "default": 45
+     },
+     "dry_run": {
+      "type": "boolean",
+      "default": false
+     }
+    }
+   }
+  },
+  {
+   "name": "world_observe",
+   "description": "全厂与行星观测（<=500 Token 仪表盘与多维查询）：scope 可选 dashboard/resources/audit/supply_points/map_tags/lane_spare/research_bottleneck/planet_status/hazard_status/surfaces/districts/capability；dashboard 在有进行中研究时附带精简 research_bottleneck 摘要，scope=research_bottleneck 返回当前研究进度、全部所需科技包的实时产能/消耗（/s 与 /min）、按缺失科技包分组的空转实验室数、bottleneck_pack、deficit_per_s 与可读 summary（兼容无研究/触发式科技）；params 字段按 scope 白名单强校验（见 params schema）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "scope": {
+      "default": "dashboard",
+      "description": "观测维度",
+      "enum": [
+       "dashboard",
+       "resources",
+       "audit",
+       "supply_points",
+       "map_tags",
+       "lane_spare",
+       "research_bottleneck",
+       "planet_status",
+       "hazard_status",
+       "surfaces",
+       "districts",
+       "capability"
+      ],
+      "type": "string"
+     },
+     "params": {
+      "anyOf": [
+       {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "radius": {
+          "anyOf": [
+           {
+            "type": "integer",
+            "minimum": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[resources] 扫描半径（格）; [audit] 审计扫描半径（格，留空按默认范围）"
+         },
+         "item": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[supply_points] 要查找供给点的物品名（必填）"
+         },
+         "item_name": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[supply_points] item 的兼容别名"
+         },
+         "samples": {
+          "anyOf": [
+           {
+            "type": "integer",
+            "minimum": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[lane_spare] 车道流量采样次数"
+         },
+         "interval_s": {
+          "anyOf": [
+           {
+            "type": "number",
+            "minimum": 0
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[lane_spare] 采样间隔（秒）"
+         },
+         "surface": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[research_bottleneck/planet_status/hazard_status/districts/capability] 目标表面名（留空默认当前激活表面）"
+         },
+         "build_mode": {
+          "anyOf": [
+           {
+            "type": "string",
+            "enum": [
+             "ghost",
+             "character",
+             "instant"
+            ]
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[capability] 预览指定施工模式下的能力档案"
+         }
+        }
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "按 scope 严格校验（未知键报错，*必填）：dashboard={}; resources={radius=128}; audit={radius?}; supply_points={item*, item_name?}; map_tags={}; lane_spare={samples?, interval_s?}; research_bottleneck={surface?}; planet_status={surface?}; hazard_status={surface?}; surfaces={}; districts={surface?}; capability={surface?, build_mode?}"
+     }
+    },
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "world_observeOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "world_events",
+   "description": "拉取或查看合并防抖后的游戏事件队列（聊天、施工完成/缺料、受袭、研究完成、行星灾害等）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "action": {
+      "default": "poll",
+      "description": "poll 拉取新事件 / summary 查看待处理摘要 / tasks 查看后台施工任务（运行中、排队、最近结果）/ cancel_task 取消后台任务（排队中的直接删掉；正在执行的几秒内中止，已下发没建完的施工一并取消）/ prioritize_task 把排队中的任务提到最前并插队：不等当前施工做完，在它等待的空档里先执行。玩家说取消、先做某件事、紧急时用；建炮塔/修防线/补弹药本来就自动插队",
+      "enum": [
+       "poll",
+       "summary",
+       "tasks",
+       "cancel_task",
+       "prioritize_task"
+      ],
+      "type": "string"
+     },
+     "max_events": {
+      "default": 30,
+      "description": "单次最多拉取事件数（1..200）",
+      "maximum": 200,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "task_id": {
+      "anyOf": [
+       {
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "cancel_task / prioritize_task 的后台任务号（如 t3）"
+     }
+    },
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "world_eventsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "world_context",
+   "description": "多表面与固定边界领地上下文切换：action 可选 switch_surface / list_districts / create_district / switch_district / init_bus（surface/district 填顶层，扩展选项见 params schema）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "action": {
+      "description": "上下文切换或领地初始化动作",
+      "enum": [
+       "switch_surface",
+       "list_districts",
+       "create_district",
+       "switch_district",
+       "init_bus"
+      ],
+      "type": "string"
+     },
+     "surface": {
+      "anyOf": [
+       {
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "目标表面名（switch_surface 必填；list_districts 可选）"
+     },
+     "district": {
+      "anyOf": [
+       {
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "目标领地/总线 ID（create_district / switch_district 必填）"
+     },
+     "params": {
+      "anyOf": [
+       {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "bus_id": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[create_district] 领地/总线 ID（兼容别名，推荐直接填顶层 district）; [switch_district] 目标领地/总线 ID（兼容别名，推荐填顶层 district）"
+         },
+         "origin_x": {
+          "anyOf": [
+           {
+            "type": "integer"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[create_district] 领地总线原点 X（与 origin_y 成对填写；留空自动选址）; [init_bus] 主总线原点 X（与 origin_y 成对填写；留空自动选址）"
+         },
+         "origin_y": {
+          "anyOf": [
+           {
+            "type": "integer"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[create_district] 领地总线原点 Y（与 origin_x 成对填写；留空自动选址）; [init_bus] 主总线原点 Y（与 origin_x 成对填写；留空自动选址）"
+         },
+         "initial_lanes": {
+          "anyOf": [
+           {
+            "type": "array",
+            "items": {
+             "type": "string"
+            }
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[create_district/init_bus] 初始公用车道物品列表"
+         },
+         "belt": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[create_district/init_bus] 指定传送带实体名（默认按当前最高科技）"
+         },
+         "supply": {
+          "anyOf": [
+           {
+            "type": "object",
+            "additionalProperties": {
+             "type": "number"
+            }
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[init_bus] 初始公用车道预设供给速率 {物品名: 件/秒}"
+         }
+        }
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "按 action 严格校验（未知键报错，*必填）：switch_surface={}; list_districts={}; create_district={bus_id?, origin_x?, origin_y?, initial_lanes?, belt?}; switch_district={bus_id?}; init_bus={origin_x?, origin_y?, initial_lanes?, supply?, belt?}"
+     }
+    },
+    "required": [
+     "action"
+    ],
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "world_contextOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "calc_ratio",
+   "description": "纯函数生产配比计算：每步机器数、原料速率、传送带占用、插件/插件塔效果与耗电（支持 2.1 1.5/√n 递减）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "product": {
+      "description": "目标产物名（如 electronic-circuit）",
+      "minLength": 1,
+      "type": "string"
+     },
+     "rate": {
+      "description": "目标产出速率（件/秒）",
+      "exclusiveMinimum": 0,
+      "type": "number"
+     },
+     "machine_tier": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "指定组装机实体名或制作速度倍率"
+     },
+     "belt_tier": {
+      "anyOf": [
+       {
+        "exclusiveMinimum": 0,
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "指定单带吞吐量（件/秒）"
+     },
+     "modules": {
+      "default": "none",
+      "description": "插件策略 none/speed/prod/efficiency",
+      "enum": [
+       "none",
+       "speed",
+       "prod",
+       "efficiency"
+      ],
+      "type": "string"
+     },
+     "beacons": {
+      "default": 0,
+      "description": "每台机器受影响的插件塔数（按 2.1 1.5/√n 递减）",
+      "minimum": 0,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "product",
+     "rate"
+    ],
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "calc_ratioOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "plan_factory",
+   "description": "规划或构建生产/科研/核电/发电/商业街/Bot 单元/品质洗炼/熔铸/高密插件塔：goal_type 可选 production/research/nuclear/mall/bot_cell/quality_upcycle/smelting/module/high_beacon/molten_foundry/power；内置研究瓶颈护栏（当前研究卡在某科技包时，若继续扩建已富余科技包或追加空转实验室会拦截并指明瓶颈与缺口，需覆盖时显式传 spec.force=true）；spec 按 goal_type 白名单强校验（未知键立即报错，详见 spec schema）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "goal_type": {
+      "default": "production",
+      "description": "建厂目标类型",
+      "enum": [
+       "production",
+       "research",
+       "nuclear",
+       "mall",
+       "bot_cell",
+       "quality_upcycle",
+       "smelting",
+       "module",
+       "high_beacon",
+       "molten_foundry",
+       "power"
+      ],
+      "type": "string"
+     },
+     "spec": {
+      "anyOf": [
+       {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "product": {
+          "type": "string",
+          "minLength": 1,
+          "description": "[production] 目标产物名（必填，如 iron-plate / automation-science-pack）; [bot_cell/module] 目标产物名（必填）; [molten_foundry] 熔炼目标（molten-iron/molten-copper）或铸造产物（iron-plate 等，必填）"
+         },
+         "rate": {
+          "anyOf": [
+           {
+            "type": "number",
+            "exclusiveMinimum": 0
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[production] 目标产率（件/秒；注意键名是 rate 不是 target_rate）; [bot_cell] 目标产率（件/秒）; [module] target_rate 的兼容别名（件/秒）; [high_beacon] 目标产率（件/秒，与 machines 二选一；都不填默认 15.0）; [molten_foundry] 目标产率（液体/s 或成品件/s）"
+         },
+         "reuse": {
+          "type": "boolean",
+          "description": "[production/research/nuclear] 是否复用已有余量与 [TAP] 供给点"
+         },
+         "district": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[production/research] 将计划固定在当前地表的指定工业区。reuse=true 仍会复用该区已有余量"
+         },
+         "labs": {
+          "anyOf": [
+           {
+            "type": "integer",
+            "minimum": 0
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[production] 规划科研瓶时附加建造的实验室数量（当前研究用到这种瓶时，按它要的全部科技包接料，缺的包从别的工业区引入）; [research] 实验室数量；不填按现有科技包产量自动配台数（不重复建科技包产线），填了缺的包先跨区引入、引不到再另建产线"
+         },
+         "mine": {
+          "type": "boolean",
+          "description": "[production/research/nuclear] 是否自动规划上游采矿与流体供给"
+         },
+         "modules": {
+          "type": "string",
+          "enum": [
+           "none",
+           "speed",
+           "prod",
+           "efficiency"
+          ],
+          "description": "[production/smelting/module] 插件策略 none/speed/prod/efficiency"
+         },
+         "measure": {
+          "type": "boolean",
+          "description": "[production/research/nuclear] 是否先实测总线公用车道真余量"
+         },
+         "power": {
+          "type": "string",
+          "enum": [
+           "auto",
+           "steam",
+           "solar",
+           "nuclear",
+           "vulcanus_acid",
+           "acid-neutralisation",
+           "acid-neutralization",
+           "heating_tower",
+           "heating-tower",
+           "fulgora_lightning",
+           "lightning",
+           "fusion"
+          ],
+          "description": "[production/research] 供电方式 auto/steam/solar/nuclear/vulcanus_acid/heating_tower/fulgora_lightning/fusion"
+         },
+         "beacons": {
+          "anyOf": [
+           {
+            "type": "boolean"
+           },
+           {
+            "type": "integer",
+            "minimum": 0
+           }
+          ],
+          "description": "[production/smelting/module] 是否启用插件塔布局（bool）; [bot_cell] 每台机器插件塔数量（非负整数）"
+         },
+         "furnace": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[production] 强制熔炉档位（如 electric-furnace）"
+         },
+         "oil_source": {
+          "type": "string",
+          "enum": [
+           "crude",
+           "coal"
+          ],
+          "description": "[production] 炼油来源 crude/coal"
+         },
+         "solid_fuel": {
+          "type": "string",
+          "enum": [
+           "gas",
+           "light",
+           "heavy"
+          ],
+          "description": "[production] 固体燃料配方来源 gas/light/heavy"
+         },
+         "allow_duplicate": {
+          "type": "boolean",
+          "description": "[production] 同产物的旧计划都已建完、玩家明确要扩产时才设 true；旧计划没建完时设了也会被拒绝"
+         },
+         "tech": {
+          "type": "string",
+          "minLength": 1,
+          "description": "[research] 目标科技名（必填，如 automation-2）"
+         },
+         "target_mw": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "[nuclear] 目标核电功率（MW，典型 40/160/480）; [power] 目标发电装机功率（MW）"
+         },
+         "reprocess": {
+          "anyOf": [
+           {
+            "type": "boolean"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[nuclear] 是否包含乏燃料后处理（默认按科技自动）"
+         },
+         "smart_fuel": {
+          "type": "boolean",
+          "description": "[nuclear] 是否启用蒸汽储罐控燃料节能电路"
+         },
+         "tier": {
+          "type": "string",
+          "enum": [
+           "bus_seed",
+           "bus",
+           "early",
+           "mid",
+           "late",
+           "space_age"
+          ],
+          "description": "[mall] 商业街档位。bus_seed = 种子作坊（默认用这个）：在研究所/电站旁建箱子喂料的小作坊（铜线、齿轮、电路板、传送带、机械臂、快速机械臂、地下带、采矿机、小电线杆、石炉、组装机），不拉长带、只手搓作坊本身，立即施工（后台任务）；之后角色施工缺这些建材自动从作坊取、等货时自己喂料。bus = 完整总线建材街（玩家要求时才用）：组装机从总线取料、成品进铁箱，整条街单独开一个 400 格宽的领地、自带冶炼采矿、接主电网；地形有宽悬崖时会卡在炸悬崖。规划后用 execute_plan 建。early/mid/late/space_age = 机器人商业街（要物流机器人与指令平台科技）"
+         },
+         "items": {
+          "anyOf": [
+           {
+            "type": "array",
+            "items": {
+             "type": "string"
+            }
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[mall] 自定义制造清单（留空按 tier 预设）"
+         },
+         "cols": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "[mall] 每行制造机列数"
+         },
+         "include_feeder": {
+          "type": "boolean",
+          "description": "[mall] 是否附带机器人自动补给箱"
+         },
+         "logistic_target": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "[mall] 物流机器人目标数"
+         },
+         "construction_target": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "[mall] 建造机器人目标数"
+         },
+         "build": {
+          "type": "boolean",
+          "description": "[mall/bot_cell/quality_upcycle/high_beacon/molten_foundry] 是否规划后立即施工"
+         },
+         "build_mode": {
+          "anyOf": [
+           {
+            "type": "string",
+            "enum": [
+             "ghost",
+             "character",
+             "instant"
+            ]
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[mall/bot_cell/quality_upcycle/smelting/module/high_beacon/molten_foundry/power] 施工模式 ghost/character/instant；一般留空用玩家设定的全局模式，instant 只在全局模式就是 instant 时可用"
+         },
+         "stock_limit": {
+          "anyOf": [
+           {
+            "type": "integer",
+            "minimum": 0
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[bot_cell] 供货箱库存上限（件）"
+         },
+         "quality": {
+          "anyOf": [
+           {
+            "type": "string",
+            "enum": [
+             "normal",
+             "uncommon",
+             "rare",
+             "epic",
+             "legendary"
+            ]
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[bot_cell] 目标品质 normal/uncommon/rare/epic/legendary"
+         },
+         "recipe": {
+          "type": "string",
+          "minLength": 1,
+          "description": "[quality_upcycle/high_beacon] 目标配方名（必填）"
+         },
+         "target_quality": {
+          "type": "string",
+          "enum": [
+           "uncommon",
+           "rare",
+           "epic",
+           "legendary"
+          ],
+          "description": "[quality_upcycle] 目标成品品质 uncommon/rare/epic/legendary"
+         },
+         "target_rate": {
+          "anyOf": [
+           {
+            "type": "number",
+            "exclusiveMinimum": 0
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[quality_upcycle] 目标高品质产出速率（件/秒）; [module] 目标产率（件/秒，默认 1.0）"
+         },
+         "output_cap": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "[quality_upcycle] 成品供货箱封顶件数"
+         },
+         "machine": {
+          "anyOf": [
+           {
+            "type": "string"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[quality_upcycle] 指定制造机实体名（默认自动选最优）; [high_beacon] 制造机实体名（assembling-machine-3/electric-furnace/foundry/electromagnetic-plant/cryogenic-plant）"
+         },
+         "quality_module": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[quality_upcycle] 指定品质插件名（默认按科技最高档）"
+         },
+         "module_quality": {
+          "type": "string",
+          "enum": [
+           "normal",
+           "uncommon",
+           "rare",
+           "epic",
+           "legendary"
+          ],
+          "description": "[quality_upcycle] 品质插件自身品质等级"
+         },
+         "include_roboport": {
+          "type": "boolean",
+          "description": "[quality_upcycle] 是否内置独立指令平台"
+         },
+         "resource": {
+          "type": "string",
+          "minLength": 1,
+          "description": "[smelting] 冶炼产物或原料名（必填，如 iron-plate / copper-plate / steel-plate）。若某条总线上这种板子的车道是西端外部来料、已有产线在取料却没人送料，冶炼会自动建在那条总线西端外，产出接到车道头（返回 head_feed）；否则建在当前总线东头空槽。熔炉的矿石/燃料口仍要另接采矿（plan_logistics mining）"
+         },
+         "target_belts": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "[smelting] 目标满带条数"
+         },
+         "furnace_tier": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[smelting] 指定熔炉档位（默认按科技）"
+         },
+         "machine_tier": {
+          "anyOf": [
+           {
+            "type": "string"
+           },
+           {
+            "type": "number"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[module] 指定机器名或速度倍率"
+         },
+         "belt_tier": {
+          "anyOf": [
+           {
+            "type": "number",
+            "exclusiveMinimum": 0
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[module] 指定单带吞吐量（件/秒）"
+         },
+         "machines": {
+          "anyOf": [
+           {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[high_beacon] 指定机器台数（1..64，与 rate 二选一）"
+         },
+         "beacons_per_machine": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8,
+          "description": "[high_beacon] 每台机器插件塔数（4..8）; [molten_foundry] 每台铸造厂插件塔数（0 或 4..8）"
+         },
+         "feeding": {
+          "type": "string",
+          "enum": [
+           "belt",
+           "bot"
+          ],
+          "description": "[high_beacon/molten_foundry] 供料方式 belt/bot"
+         },
+         "mode": {
+          "type": "string",
+          "enum": [
+           "auto",
+           "smelter",
+           "casting"
+          ],
+          "description": "[molten_foundry] 模式 auto/smelter/casting"
+         },
+         "source": {
+          "type": "string",
+          "enum": [
+           "auto",
+           "ore",
+           "lava"
+          ],
+          "description": "[molten_foundry] 液态金属来源 auto/ore/lava"
+         },
+         "kind": {
+          "type": "string",
+          "enum": [
+           "auto",
+           "steam",
+           "solar",
+           "nuclear",
+           "vulcanus_acid",
+           "heating_tower",
+           "fulgora_lightning",
+           "fusion"
+          ],
+          "description": "[power] 发电类型 auto/steam/solar/nuclear/vulcanus_acid/heating_tower/fulgora_lightning/fusion"
+         },
+         "import": {
+          "type": "boolean",
+          "description": "[research] 本区缺的科技包先从别的工业区余量车道引入（加一条外部车道，建完自动跨区接带），引不到才另建产线；默认 true"
+         },
+         "allow_partial": {
+          "type": "boolean",
+          "description": "[production/research] 规划时发现本工业区往东放不下全部总线模块会直接报错；确认只建放得下的前半段时设 true"
+         },
+         "force": {
+          "type": "boolean",
+          "description": "[production/research/module] 显式跳过研究瓶颈护栏（当前研究卡在其他科技包而本次规划扩建已富余科技包或追加空转实验室时会拦截；确需继续时设 true，默认 false）"
+         }
+        }
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "按 goal_type 严格校验（未知键报错，*必填）：production={product*, district?, rate=1.0, reuse=true, labs=0, mine=true, modules='none', measure=true, power='steam', beacons=false, furnace?, oil_source='crude', solid_fuel='gas', allow_duplicate=false, allow_partial=false, force=false}; research={tech*, district?, labs?, reuse=true, mine=true, measure=true, power='steam', import=true, allow_partial=false, force=false}; nuclear={target_mw=160.0, reuse=true, mine=true, measure=true, reprocess?, smart_fuel=false}; mall={tier='mid', items?, cols=8, include_feeder=false, logistic_target=200, construction_target=100, build=false, build_mode?}; bot_cell={product*, rate=0.5, beacons=0, stock_limit?, quality?, build=false, build_mode?}; quality_upcycle={recipe*, target_quality='legendary', target_rate=0.05, output_cap=50, machine?, quality_module?, module_quality='normal', include_roboport=true, build=false, build_mode?}; smelting={resource*, target_belts=1.0, furnace_tier?, build_mode?, modules='none', beacons=false}; module={product*, target_rate?, rate?, machine_tier?, belt_tier?, build_mode?, modules='none', beacons=false, force=false}; high_beacon={recipe*, rate?, machines?, machine='assembling-machine-3', beacons_per_machine=8, feeding='belt', build=false, build_mode?}; molten_foundry={product*, rate=45.0, mode='auto', source='auto', beacons_per_machine=0, feeding='belt', build=false, build_mode?}; power={target_mw=36.0, build_mode?, kind='auto'}"
+     }
+    },
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "plan_factoryOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "plan_logistics",
+   "description": "跨领地外部物流：kind 可选 mining/check_mines（核对电力、储量与已登记送料线，可修复受损设备）/power_link（接通断开的电网：缺电的孤立网拉杆接到有电源的网）/supply_ports（给计划里已建好却没人送料的原矿/煤口补采矿送料，坐标自动取）/rail_direct/rail_station/rail_segment/rail_dispatch/robonet/trains_status/rail_network_status（只读 SpatialRegistry 与 ExternalPort；spec 按 kind 白名单强校验，详见 spec schema）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "kind": {
+      "description": "外部物流类型",
+      "enum": [
+       "mining",
+       "check_mines",
+       "power_link",
+       "supply_ports",
+       "rail_direct",
+       "rail_station",
+       "rail_segment",
+       "rail_dispatch",
+       "robonet",
+       "trains_status",
+       "rail_network_status"
+      ],
+      "type": "string"
+     },
+     "spec": {
+      "anyOf": [
+       {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "items": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          },
+          "minItems": 1,
+          "description": "[mining] 要开采并输送的原矿/煤列表（必填，非空数组）"
+         },
+         "x": {
+          "anyOf": [
+           {
+            "type": "integer"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[mining] 目标输入口外侧 X 坐标（必填）; [rail_station] 站台放置 X 坐标（与 y 成对填写；留空自动选址）; [rail_segment] 积木放置基准 X 坐标（必填）"
+         },
+         "y": {
+          "anyOf": [
+           {
+            "type": "integer"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[mining] 目标输入口外侧 Y 坐标（必填）; [rail_station] 站台放置 Y 坐标（与 x 成对填写；留空自动选址）; [rail_segment] 积木放置基准 Y 坐标（必填）"
+         },
+         "rate": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "[mining] 目标供矿速率（件/秒）; [rail_direct] 目标运力（件/秒或流体/秒）"
+         },
+         "direction": {
+          "type": "string",
+          "enum": [
+           "N",
+           "S",
+           "E",
+           "W"
+          ],
+          "description": "[mining] 料流进入端口的方向 N/S/E/W; [rail_segment] 朝向 N/S/E/W"
+         },
+         "build_mode": {
+          "anyOf": [
+           {
+            "type": "string",
+            "enum": [
+             "ghost",
+             "character",
+             "instant"
+            ]
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[mining/check_mines/power_link/supply_ports/rail_direct/rail_station/rail_segment/rail_dispatch/robonet] 施工模式 ghost/character/instant；一般留空用玩家设定的全局模式，instant 只在全局模式就是 instant 时可用"
+         },
+         "repair": {
+          "type": "boolean",
+          "description": "[check_mines] 发现枯竭/欠产矿场时是否自动补建修复"
+         },
+         "max_gap": {
+          "type": "number",
+          "minimum": 4.0,
+          "maximum": 1024.0,
+          "description": "[power_link] 两网最近杆距超过这么多格就不拉杆（改为建议就近建电站）"
+         },
+         "dry_run": {
+          "type": "boolean",
+          "description": "[power_link] 只诊断电网拓扑与要拉的杆数，不施工"
+         },
+         "plan_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "[supply_ports] 要补送料的计划 id（如 p6）：给它已建好却没人送料的原矿/煤外部口补采矿并立即施工；计划所在领地里没人送料的西端车道（溢出到新领地时开的板子车道），从别的领地同物品车道东端拉带接到车道头（返回 lane_links）"
+         },
+         "run": {
+          "type": "boolean",
+          "description": "[supply_ports] 补完步骤后是否立即按计划施工（角色模式会等施工完成、缺料自动补料）"
+         },
+         "resource": {
+          "type": "string",
+          "minLength": 1,
+          "description": "[rail_direct] 远矿或流体名（必填，如 iron-ore / crude-oil / scrap）"
+         },
+         "max_radius": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "[rail_direct] 最大搜矿半径（格）"
+         },
+         "wagons": {
+          "anyOf": [
+           {
+            "type": "integer",
+            "minimum": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[rail_direct] 单列车厢节数（1-N-1）; [rail_station] 适配车厢数; [rail_dispatch] 每列车厢节数（留空跟随站台配置）"
+         },
+         "min_dist": {
+          "type": "number",
+          "minimum": 0,
+          "description": "[rail_direct] 排除距离总线小于 min_dist 的近矿"
+         },
+         "elevated": {
+          "type": "string",
+          "enum": [
+           "auto",
+           "always",
+           "never"
+          ],
+          "description": "[rail_direct] 高架铁路策略 auto/always/never"
+         },
+         "allow_foundation": {
+          "type": "boolean",
+          "description": "[rail_direct] 是否允许在深油海/熔岩打 foundation 地基立墩"
+         },
+         "signals": {
+          "type": "boolean",
+          "description": "[rail_direct] 是否沿地面直轨成对加装双向信号灯"
+         },
+         "kind": {
+          "type": "string",
+          "enum": [
+           "load",
+           "unload",
+           "refuel",
+           "straight",
+           "curve_right",
+           "curve_left",
+           "t_junction"
+          ],
+          "description": "[rail_station] 站台类型 load/unload/refuel（必填）; [rail_segment] 双轨 RHD 积木类型 straight/curve_right/curve_left/t_junction（必填）"
+         },
+         "item": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[rail_station] 装卸物品名（load/unload 必填；refuel 请改用 fuel_item）; [rail_dispatch] 干线运输物品名（必填）"
+         },
+         "max_trains": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "[rail_station] 动态限车上限"
+         },
+         "fuel_item": {
+          "type": "string",
+          "minLength": 1,
+          "description": "[rail_station] 加油站燃料物品名（默认 auto）; [rail_dispatch] 机车燃料物品名（默认 auto）"
+         },
+         "station_name": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[rail_station] 自定义站名（留空按标准 [L]/[U]/[Refuel]）"
+         },
+         "length": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "[rail_segment] 直段长度（格，仅 straight 使用）"
+         },
+         "count": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "[rail_dispatch] 投放列车数量"
+         },
+         "fuel_threshold": {
+          "anyOf": [
+           {
+            "type": "integer",
+            "minimum": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[rail_dispatch] 低燃料触发加油中断阈值"
+         },
+         "enable_refuel_interrupt": {
+          "type": "boolean",
+          "description": "[rail_dispatch] 是否启用 Factorio 2.1 自动加油中断"
+         },
+         "area": {
+          "anyOf": [
+           {
+            "type": "array",
+            "items": {
+             "type": "integer"
+            },
+            "minItems": 4,
+            "maxItems": 4
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[robonet] [x0,y0,x1,y1] 矩形区域（与 x0/y0/x1/y1 二选一必填）"
+         },
+         "x0": {
+          "anyOf": [
+           {
+            "type": "integer"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[robonet] 区域左边界 X（未传 area 时必填）"
+         },
+         "y0": {
+          "anyOf": [
+           {
+            "type": "integer"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[robonet] 区域上边界 Y（未传 area 时必填）"
+         },
+         "x1": {
+          "anyOf": [
+           {
+            "type": "integer"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[robonet] 区域右边界 X（未传 area 时必填）"
+         },
+         "y1": {
+          "anyOf": [
+           {
+            "type": "integer"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[robonet] 区域下边界 Y（未传 area 时必填）"
+         },
+         "spacing": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "[robonet] 指令平台网格间距（格）"
+         },
+         "charging_cluster": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "[robonet] 中央充电簇附加指令平台数"
+         },
+         "storage_chests": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "[robonet] 中央仓储箱数"
+         },
+         "include_feeder": {
+          "type": "boolean",
+          "description": "[robonet] 是否附带机器人自动补给箱"
+         },
+         "logistic_target": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "[robonet] 物流机器人目标数"
+         },
+         "construction_target": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "[robonet] 建造机器人目标数"
+         },
+         "low_fuel_threshold": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "[rail_network_status] 低燃料告警阈值"
+         }
+        }
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "按 kind 严格校验（未知键报错，*必填）：mining={items*, x*, y*, rate=15.0, direction='N', build_mode?}; check_mines={repair=false, build_mode?}; power_link={max_gap=128.0, dry_run=false, build_mode?}; supply_ports={plan_id*, run=true, build_mode?}; rail_direct={resource*, rate=15.0, max_radius=2048, wagons=2, min_dist=0.0, build_mode?, elevated='auto', allow_foundation=false, signals=false}; rail_station={kind*, item?, x?, y?, wagons=2, max_trains=2, fuel_item='auto', station_name?, build_mode?}; rail_segment={kind*, x*, y*, length=32, direction='E', build_mode?}; rail_dispatch={item*, count=1, wagons?, fuel_item='auto', fuel_threshold?, enable_refuel_interrupt=true, build_mode?}; robonet={area*, x0?, y0?, x1?, y1?, spacing=48, charging_cluster=2, storage_chests=6, include_feeder=false, logistic_target=200, construction_target=100, build_mode?}; trains_status={}; rail_network_status={low_fuel_threshold=20}"
+     }
+    },
+    "required": [
+     "kind"
+    ],
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "plan_logisticsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "plan_terrain",
+   "description": "全星球地形铺平 area=[x0,y0,x1,y1]（Nauvis/Gleba 填海、Vulcanus/Fulgora foundation、Aquilo 两阶段 ice-platform+concrete 禁 stone-brick）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "area": {
+      "description": "[x0, y0, x1, y1] 矩形区域",
+      "items": {
+       "type": "integer"
+      },
+      "maxItems": 4,
+      "minItems": 4,
+      "type": "array"
+     },
+     "clear_cliffs": {
+      "type": "boolean",
+      "default": false,
+      "description": "在该区域内同时清理悬崖（会核对禁建区和玩家建筑）"
+     },
+     "tile_item": {
+      "anyOf": [
+       {
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "指定铺地物品（留空按星球规则自动选；Aquilo 禁 stone-brick）"
+     },
+     "build_mode": {
+      "anyOf": [
+       {
+        "enum": [
+         "ghost",
+         "character",
+         "instant"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "施工模式 ghost/character/instant；一般留空用玩家设定的全局模式，instant 只在全局模式就是 instant 时可用"
+     }
+    },
+    "required": [
+     "area"
+    ],
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "plan_terrainOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "plan_defense",
+   "description": "全行星防御与灾害防护：action 可选 plan / demolisher_killbox / status / resupply / repair / maintain（自动适配 Nauvis/Gleba 禁墙/Fulgora 避雷/Aquilo 防冻/Vulcanus 杀伤阵/太空平台；无敌人/和平模式或无敌方威胁时 plan/demolisher_killbox 直接返回“本局没有敌人，不需要防御”，环境防护与 spec.force=true 不受限；spec 按 action 强校验）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "action": {
+      "default": "plan",
+      "description": "防御规划或运维动作",
+      "enum": [
+       "plan",
+       "demolisher_killbox",
+       "status",
+       "resupply",
+       "repair",
+       "maintain"
+      ],
+      "type": "string"
+     },
+     "spec": {
+      "anyOf": [
+       {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "threat_radius": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "[plan] 扫描虫巢威胁半径（格）"
+         },
+         "spacing": {
+          "anyOf": [
+           {
+            "type": "integer",
+            "minimum": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[plan] 炮塔间距（格，默认按炮塔类型自动）"
+         },
+         "ammo": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "[plan] 每座实弹炮塔初始配弹数"
+         },
+         "walls": {
+          "type": "boolean",
+          "description": "[plan] 是否修建连续石墙（Gleba 踩踏者默认禁墙）"
+         },
+         "turret": {
+          "anyOf": [
+           {
+            "type": "string",
+            "enum": [
+             "gun",
+             "laser",
+             "mixed",
+             "tesla",
+             "rocket",
+             "railgun",
+             "gleba",
+             "auto"
+            ]
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[plan] 炮塔策略 gun/laser/mixed/tesla/rocket/railgun/gleba/auto"
+         },
+         "wall_layers": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "[plan] 石墙层数"
+         },
+         "gates": {
+          "type": "boolean",
+          "description": "[plan] 墙体跨路/带时是否自动留闸门"
+         },
+         "radar": {
+          "anyOf": [
+           {
+            "type": "boolean"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[plan] 是否沿防线加装雷达"
+         },
+         "flamethrower": {
+          "type": "boolean",
+          "description": "[plan] 是否加装火焰炮塔"
+         },
+         "dedupe": {
+          "type": "boolean",
+          "description": "[plan] 是否跳过已有防线覆盖的边界"
+         },
+         "artillery": {
+          "type": "boolean",
+          "description": "[plan] 是否在内侧加装重炮炮塔"
+         },
+         "mode": {
+          "anyOf": [
+           {
+            "type": "string",
+            "enum": [
+             "lightning",
+             "thermal",
+             "platform",
+             "demolisher"
+            ]
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[plan] 强制防御模式 lightning/thermal/platform/demolisher"
+         },
+         "allow_explosive": {
+          "type": "boolean",
+          "description": "[plan] 是否允许火箭炮塔装爆炸火箭（默认防友伤关闭）"
+         },
+         "target_x": {
+          "type": "number",
+          "description": "[demolisher_killbox] 毁灭者目标坐标 X（必填）"
+         },
+         "target_y": {
+          "type": "number",
+          "description": "[demolisher_killbox] 毁灭者目标坐标 Y（必填）"
+         },
+         "tier": {
+          "type": "string",
+          "enum": [
+           "auto",
+           "railgun",
+           "tesla",
+           "artillery",
+           "gun"
+          ],
+          "description": "[demolisher_killbox] 杀伤阵档位 auto/railgun/tesla/artillery/gun"
+         },
+         "count": {
+          "anyOf": [
+           {
+            "type": "integer",
+            "minimum": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[demolisher_killbox] 覆盖炮塔数量"
+         },
+         "low": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "[status] 低弹药告警阈值"
+         },
+         "min_ammo": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "[resupply/maintain] 触发补弹的最低余弹数"
+         },
+         "fill": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "[resupply/maintain] 单座炮塔补弹目标数"
+         },
+         "build_mode": {
+          "anyOf": [
+           {
+            "type": "string",
+            "enum": [
+             "ghost",
+             "character",
+             "instant"
+            ]
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[resupply/repair/maintain] 施工模式 ghost/character/instant；一般留空用玩家设定的全局模式，instant 只在全局模式就是 instant 时可用"
+         },
+         "item": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[resupply/maintain] 指定弹药物品名（留空自动按科技）"
+         },
+         "rebuild": {
+          "type": "boolean",
+          "description": "[resupply/maintain] 是否顺带补建被摧毁工事"
+         },
+         "repair": {
+          "type": "boolean",
+          "description": "[resupply/maintain] 是否顺带维修受损工事"
+         },
+         "upgrade_ammo": {
+          "type": "boolean",
+          "description": "[resupply/maintain] 是否将旧弹药升级为更高档弹药"
+         },
+         "all_entities": {
+          "type": "boolean",
+          "description": "[repair] 是否维修全厂受损实体并按账本补建当前工业区的缺失产线（False 仅修防御工事）"
+         },
+         "force": {
+          "type": "boolean",
+          "description": "[plan/demolisher_killbox] 无敌人/和平模式下默认直接返回“本局没有敌人，不需要防御”；确需强制规划时设 true（默认 false）"
+         }
+        }
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "按 action 严格校验（未知键报错，*必填）：plan={threat_radius=400.0, spacing?, ammo=50, walls=false, turret?, wall_layers=1, gates=true, radar?, flamethrower=false, dedupe=true, artillery=false, mode?, allow_explosive=false, force=false}; demolisher_killbox={target_x*, target_y*, tier='auto', count?, force=false}; status={low=10}; resupply={min_ammo=20, fill=50, build_mode?, item?, rebuild=true, repair=false, upgrade_ammo=false}; repair={build_mode?, all_entities=false}; maintain={min_ammo=20, fill=50, build_mode?, item?, rebuild=true, repair=true, upgrade_ammo=false}"
+     }
+    },
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "plan_defenseOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "evolve_factory",
+   "description": "合同账本驱动的存量工厂演进事务：action 可选 upgrade_research / plan_upgrade / upgrade_factory / plan_modules / fill_modules / plan_beacons / add_beacons / add_gas_sink / add_meters（自动校验电网与限速器，严禁动玩家建筑；spec 按 action 强校验）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "action": {
+      "description": "存量工厂演进动作",
+      "enum": [
+       "upgrade_research",
+       "plan_upgrade",
+       "upgrade_factory",
+       "plan_modules",
+       "fill_modules",
+       "plan_beacons",
+       "add_beacons",
+       "add_gas_sink",
+       "add_meters"
+      ],
+      "type": "string"
+     },
+     "spec": {
+      "anyOf": [
+       {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "apply": {
+          "type": "boolean",
+          "description": "[upgrade_research] 是否将建议的升级科技直接加入研究队列; [add_gas_sink/add_meters] True 立即执行施工，False 仅预览方案"
+         },
+         "kinds": {
+          "anyOf": [
+           {
+            "type": "array",
+            "items": {
+             "type": "string",
+             "enum": [
+              "assembler",
+              "furnace",
+              "inserter",
+              "belt"
+             ]
+            }
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[plan_upgrade/upgrade_factory] 限定升级实体类别列表 assembler/furnace/inserter/belt（留空覆盖全部）"
+         },
+         "build_mode": {
+          "anyOf": [
+           {
+            "type": "string",
+            "enum": [
+             "ghost",
+             "character",
+             "instant"
+            ]
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[upgrade_factory/fill_modules/add_beacons/add_gas_sink/add_meters] 施工模式 ghost/character/instant；一般留空用玩家设定的全局模式，instant 只在全局模式就是 instant 时可用"
+         },
+         "policy": {
+          "type": "string",
+          "enum": [
+           "auto",
+           "speed",
+           "prod",
+           "efficiency"
+          ],
+          "description": "[plan_modules/fill_modules] 插件优化策略 auto/speed/prod/efficiency"
+         },
+         "recipes": {
+          "anyOf": [
+           {
+            "type": "array",
+            "items": {
+             "type": "string"
+            }
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[plan_modules/fill_modules/plan_beacons/add_beacons] 限定配方名列表（留空扫描全部 AI 机器）"
+         },
+         "samples": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "[plan_modules/fill_modules] 机器工作状态采样次数"
+         },
+         "interval_s": {
+          "type": "number",
+          "minimum": 0,
+          "description": "[plan_modules/fill_modules] 采样间隔（秒，单测可传 0）"
+         },
+         "max_beacons": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "[plan_beacons/add_beacons] 最多新装插件塔座数（0 仅升级已有插件塔内插件）"
+         },
+         "power": {
+          "type": "string",
+          "enum": [
+           "auto",
+           "steam",
+           "solar",
+           "nuclear",
+           "vulcanus_acid",
+           "acid-neutralisation",
+           "acid-neutralization",
+           "heating_tower",
+           "heating-tower",
+           "fulgora_lightning",
+           "lightning",
+           "fusion"
+          ],
+          "description": "[plan_beacons/add_beacons] 电网余量不足时的前置补电类型"
+         },
+         "module_id": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[add_gas_sink/add_meters] 指定目标模块 ID（留空处理全部符合条件的模块）"
+         }
+        }
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "按 action 严格校验（未知键报错，*必填）：upgrade_research={apply=true}; plan_upgrade={kinds?}; upgrade_factory={kinds?, build_mode?}; plan_modules={policy='auto', recipes?, samples=6, interval_s=5.0}; fill_modules={policy='auto', recipes?, build_mode?, samples=6, interval_s=5.0}; plan_beacons={recipes?, max_beacons=40, power='steam'}; add_beacons={recipes?, build_mode?, max_beacons=40, power='steam'}; add_gas_sink={module_id?, build_mode?, apply=true}; add_meters={module_id?, build_mode?, apply=true}"
+     }
+    },
+    "required": [
+     "action"
+    ],
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "evolve_factoryOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "space_ops",
+   "description": "太空平台与跨星物流：action 可选 plan_platform / launch_platform / status / set_schedule / setup_route / quotas / quota_add（spec 按 action 白名单强校验）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "action": {
+      "description": "太空平台与跨星物流动作",
+      "enum": [
+       "plan_platform",
+       "launch_platform",
+       "status",
+       "set_schedule",
+       "setup_route",
+       "quotas",
+       "quota_add"
+      ],
+      "type": "string"
+     },
+     "spec": {
+      "anyOf": [
+       {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "layout": {
+          "type": "string",
+          "enum": [
+           "basic",
+           "science",
+           "inner_freighter",
+           "aquilo_cruiser",
+           "shattered_dreadnought"
+          ],
+          "description": "[plan_platform/launch_platform] 平台布局模板 basic/science/inner_freighter/aquilo_cruiser/shattered_dreadnought"
+         },
+         "horizon_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "[plan_platform] 地面补给产线备料周期（秒）"
+         },
+         "robots": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "[plan_platform] 补给站配置的物流机器人数量"
+         },
+         "reuse": {
+          "type": "boolean",
+          "description": "[plan_platform] 是否复用已有产线余量"
+         },
+         "mine": {
+          "type": "boolean",
+          "description": "[plan_platform] 是否自动规划上游采矿"
+         },
+         "measure": {
+          "type": "boolean",
+          "description": "[plan_platform] 是否先实测总线车道余量"
+         },
+         "power": {
+          "type": "string",
+          "enum": [
+           "auto",
+           "steam",
+           "solar",
+           "nuclear",
+           "vulcanus_acid",
+           "acid-neutralisation",
+           "acid-neutralization",
+           "heating_tower",
+           "heating-tower",
+           "fulgora_lightning",
+           "lightning",
+           "fusion"
+          ],
+          "description": "[plan_platform] 前置补电类型"
+         },
+         "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "[launch_platform/status] 太空平台名称; [set_schedule] 太空平台名称（必填）; [setup_route] 跨星货船平台名称（必填）"
+         },
+         "planet": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[launch_platform] 发射所在星球名（默认当前激活表面）"
+         },
+         "build_mode": {
+          "anyOf": [
+           {
+            "type": "string",
+            "enum": [
+             "ghost",
+             "character",
+             "instant"
+            ]
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[launch_platform] 施工模式 ghost/character/instant；一般留空用玩家设定的全局模式，instant 只在全局模式就是 instant 时可用"
+         },
+         "schedule": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "station": {
+             "type": "string",
+             "minLength": 1,
+             "description": "目标星球/站点名（必填，如 nauvis/vulcanus/fulgora/gleba/aquilo）"
+            },
+            "wait_conditions": {
+             "anyOf": [
+              {
+               "type": "array",
+               "items": {
+                "type": "object",
+                "properties": {
+                 "type": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "等待条件类型（如 item_count/inactivity/time/full/empty/circuit）"
+                 },
+                 "compare_type": {
+                  "anyOf": [
+                   {
+                    "type": "string",
+                    "enum": [
+                     "and",
+                     "or"
+                    ]
+                   },
+                   {
+                    "type": "null"
+                   }
+                  ],
+                  "description": "与前一条条件的逻辑组合 and/or"
+                 },
+                 "ticks": {
+                  "anyOf": [
+                   {
+                    "type": "integer",
+                    "minimum": 0
+                   },
+                   {
+                    "type": "null"
+                   }
+                  ],
+                  "description": "等待时长 tick（60 tick = 1 秒）"
+                 },
+                 "condition": {
+                  "anyOf": [
+                   {
+                    "type": "object"
+                   },
+                   {
+                    "type": "null"
+                   }
+                  ],
+                  "description": "物品/信号比较条件对象（如 {first_signal, comparator, constant}）"
+                 },
+                 "station": {
+                  "anyOf": [
+                   {
+                    "type": "string",
+                    "minLength": 1
+                   },
+                   {
+                    "type": "null"
+                   }
+                  ],
+                  "description": "可选关联站点名"
+                 },
+                 "planet": {
+                  "anyOf": [
+                   {
+                    "type": "string",
+                    "minLength": 1
+                   },
+                   {
+                    "type": "null"
+                   }
+                  ],
+                  "description": "可选关联星球名"
+                 },
+                 "invert": {
+                  "anyOf": [
+                   {
+                    "type": "boolean"
+                   },
+                   {
+                    "type": "null"
+                   }
+                  ],
+                  "description": "是否对条件取反"
+                 }
+                },
+                "required": [
+                 "type"
+                ],
+                "additionalProperties": false
+               }
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "description": "离站等待条件列表"
+            },
+            "temporary": {
+             "anyOf": [
+              {
+               "type": "boolean"
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "description": "是否临时停靠站"
+            },
+            "allows_unloading": {
+             "anyOf": [
+              {
+               "type": "boolean"
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "description": "是否允许在此站卸货"
+            },
+            "unload_count": {
+             "anyOf": [
+              {
+               "type": "integer",
+               "minimum": 0
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "description": "卸货数量上限"
+            }
+           },
+           "required": [
+            "station"
+           ],
+           "additionalProperties": false
+          },
+          "minItems": 1,
+          "description": "[set_schedule] 航线时刻表站点列表（必填，每项须含 station）"
+         },
+         "paused": {
+          "anyOf": [
+           {
+            "type": "boolean"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[set_schedule] 是否暂停航线自动飞行; [setup_route] 写入航线后是否保持暂停"
+         },
+         "from_planet": {
+          "type": "string",
+          "enum": [
+           "nauvis",
+           "vulcanus",
+           "fulgora",
+           "gleba",
+           "aquilo"
+          ],
+          "description": "[setup_route] 出发装货星球 nauvis/vulcanus/fulgora/gleba/aquilo（必填）"
+         },
+         "to_planet": {
+          "type": "string",
+          "enum": [
+           "nauvis",
+           "vulcanus",
+           "fulgora",
+           "gleba",
+           "aquilo"
+          ],
+          "description": "[setup_route] 目的卸货星球 nauvis/vulcanus/fulgora/gleba/aquilo（必填）"
+         },
+         "items": {
+          "type": "object",
+          "additionalProperties": {
+           "type": "integer"
+          },
+          "minProperties": 1,
+          "description": "[setup_route] 跨星运货清单 {物品名: 正整数数量}（必填，非空）"
+         },
+         "layout_hint": {
+          "anyOf": [
+           {
+            "type": "string",
+            "enum": [
+             "basic",
+             "science",
+             "inner_freighter",
+             "aquilo_cruiser",
+             "shattered_dreadnought"
+            ]
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[setup_route] 可选平台布局模板 basic/science/inner_freighter/aquilo_cruiser/shattered_dreadnought"
+         },
+         "wait_ticks": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "[setup_route] 站点停留等待 tick 数"
+         },
+         "module_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "[quota_add] 带定额放行的产线模块 ID（必填）"
+         },
+         "n": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "description": "[quota_add] 追加定额件数（正整数，必填）"
+         }
+        }
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "按 action 严格校验（未知键报错，*必填）：plan_platform={layout='basic', horizon_s=3600.0, robots=10, reuse=true, mine=true, measure=true, power='steam'}; launch_platform={name='AI 平台 1', layout='basic', planet?, build_mode?}; status={name='AI 平台 1'}; set_schedule={name*, schedule*, paused?}; setup_route={name*, from_planet*, to_planet*, items*, layout_hint?, wait_ticks=1800, paused=false}; quotas={}; quota_add={module_id*, n*}"
+     }
+    },
+    "required": [
+     "action"
+    ],
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "space_opsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "execute_plan",
+   "description": "统一执行引擎：按 plan_id 推进计划（自动校验 Barrier 并触发 DeferredHook）；也可通过 options.action 执行 ghost_status / activate_trains / set_research / flush_hooks / resume_jobs（补料续建所有缺料卡住的角色施工任务）/ demolish_module（拆掉总线上一条产线腾出原位重建）/ abandon_plan（放弃未完工的计划，保留已建实体）（options 按 action 强校验）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "plan_id": {
+      "anyOf": [
+       {
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "要推进或查虚影的计划 ID（run 动作必填）"
+     },
+     "options": {
+      "anyOf": [
+       {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "action": {
+          "type": "string",
+          "enum": [
+           "run",
+           "ghost_status",
+           "activate_trains",
+           "set_research",
+           "flush_hooks",
+           "resume_jobs",
+           "demolish_module",
+           "abandon_plan"
+          ],
+          "description": "[run] 执行子动作（默认 run 推进计划）; [ghost_status] 查询未完工虚影与代理状态; [activate_trains] 激活待机车完工的铁路列车; [set_research] 将科技加入研究队列; [flush_hooks] 手动检查并触发已就绪的 DeferredHook; [resume_jobs] 把所有因缺料卡住的角色施工任务逐个补料（回燃烧村收板手搓）、恢复并等完工；不属于任何计划的任务也管; [demolish_module] 拆除总线上的一条产线（只拆 AI 建的实体，人类建筑不碰），腾出原位置给重建用；车道保留给重建的产线；不填 module_id 时只列出该工业区的产线（仅 Rust 版）"
+         },
+         "plan_id": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[run] 计划 ID（兼容别名，推荐直接填顶层 plan_id）; [ghost_status] 仅查询指定计划的虚影（留空查全表面）"
+         },
+         "build_mode": {
+          "anyOf": [
+           {
+            "type": "string",
+            "enum": [
+             "ghost",
+             "character",
+             "instant"
+            ]
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[run/activate_trains] 施工模式 ghost/character/instant；一般留空用玩家设定的全局模式，instant 只在全局模式就是 instant 时可用; [demolish_module] 施工模式；一般留空用玩家设定的全局模式"
+         },
+         "max_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "[run] 单次最多推进步骤数"
+         },
+         "wait_character": {
+          "type": "boolean",
+          "description": "[run] character 模式下是否阻塞等待当前步完工"
+         },
+         "step_timeout_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "[run] 单步等待超时（秒）"
+         },
+         "tech_name": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[set_research] 目标科技名（必填）"
+         },
+         "tech": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[set_research] tech_name 的兼容别名"
+         },
+         "mode": {
+          "type": "string",
+          "enum": [
+           "append",
+           "front",
+           "replace"
+          ],
+          "description": "[set_research] 入队模式 append/front/replace"
+         },
+         "on_event": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[flush_hooks] 仅刷新指定事件类型的钩子（留空刷新全部）"
+         },
+         "timeout_s": {
+          "type": "number",
+          "minimum": 10.0,
+          "maximum": 3600.0,
+          "description": "[resume_jobs] 每个任务最多等多少秒"
+         },
+         "max_jobs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50,
+          "description": "[resume_jobs] 本次最多处理几个卡住的任务"
+         },
+         "module_id": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[demolish_module] 要拆的产线编号（先不填调用一次查编号）"
+         },
+         "district_id": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[demolish_module] 产线所在工业区（留空为当前工业区）"
+         },
+         "dry_run": {
+          "type": "boolean",
+          "description": "[demolish_module] 只列出会拆掉和补回哪些实体，不施工"
+         }
+        }
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "按 action（默认 'run'）严格校验（未知键报错，*必填）：run={plan_id?, build_mode?, max_steps=20, wait_character=false, step_timeout_s=300.0}; ghost_status={plan_id?}; activate_trains={build_mode?}; set_research={tech_name*, tech?, mode='append'}; flush_hooks={on_event?}; resume_jobs={timeout_s=600.0, max_jobs=6}; demolish_module={module_id?, district_id?, build_mode?, dry_run=false}"
+     }
+    },
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "execute_planOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "bootstrap_starter",
+   "description": "阶段式自给自足模块建造器（allow_cheats=false）：支持 power/red_science 燃烧自举，以及 green_science/blue_science/rocket/platform 与 vulcanus/fulgora/gleba/aquilo 独立自给自足工业区建造与自检（options 按 stage 强校验）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "stage": {
+      "default": "power",
+      "description": "建造阶段：power / red_science / green_science / blue_science / rocket / platform / vulcanus / fulgora / gleba / aquilo",
+      "enum": [
+       "power",
+       "red_science",
+       "green_science",
+       "blue_science",
+       "rocket",
+       "platform",
+       "vulcanus",
+       "fulgora",
+       "gleba",
+       "aquilo"
+      ],
+      "type": "string"
+     },
+     "options": {
+      "anyOf": [
+       {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "boilers": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "[power/red_science] 蒸汽锅炉数量（每台 1.8 MW）"
+         },
+         "target_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "目标产率（件/秒）"
+         },
+         "rate": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "目标产率别名（件/秒）"
+         },
+         "target_labs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "[science] 目标实验室数量"
+         },
+         "labs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "[green_science/blue_science] 实验室数量别名"
+         },
+         "verify_tech": {
+          "type": "string",
+          "minLength": 1,
+          "description": "[science] 验收研究科技名"
+         },
+         "tech": {
+          "type": "string",
+          "minLength": 1,
+          "description": "[green_science/blue_science] 验收科技名别名"
+         },
+         "district": {
+          "type": "string",
+          "minLength": 1,
+          "description": "自定义独立工业区名（默认按阶段自动隔离）"
+         },
+         "origin_x": {
+          "type": "integer",
+          "description": "可选工业区原点 X"
+         },
+         "origin_y": {
+          "type": "integer",
+          "description": "可选工业区原点 Y"
+         },
+         "power": {
+          "type": "string",
+          "minLength": 1,
+          "description": "[production] 供电方式（auto/steam/solar/heating-tower 等）"
+         },
+         "layout": {
+          "type": "string",
+          "enum": [
+           "basic",
+           "science",
+           "inner_freighter",
+           "aquilo_cruiser",
+           "shattered_dreadnought"
+          ],
+          "description": "[platform] 太空平台布局"
+         },
+         "horizon_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "[platform] 补给窗口秒数"
+         },
+         "robots": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "[platform] 物流机器人数量"
+         },
+         "apply_meters": {
+          "type": "boolean",
+          "description": "建完后自动加装限速表（blue_science 默认 true）"
+         },
+         "max_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "单次最多执行步数"
+         },
+         "verify": {
+          "type": "boolean",
+          "description": "是否执行建后实机自检"
+         },
+         "dry_run": {
+          "type": "boolean",
+          "description": "仅预览阶段规格、前置核对与内部配比，不修改游戏"
+         },
+         "build_mode": {
+          "type": "string",
+          "enum": [
+           "ghost",
+           "character",
+           "instant"
+          ],
+          "description": "施工模式"
+         }
+        }
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "按 stage 严格校验（未知键报错）：power/red_science 保持原样；green_science/blue_science/rocket/platform/vulcanus/fulgora/gleba/aquilo 支持自给自足模块参数与 dry_run"
+     }
+    },
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "bootstrap_starterOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "manage_engineers",
+   "description": "玩家显式授权的多 AI 虚拟工程师管理与单角色控制（严守 C5 玩家主权，绝不擅自自动生成）：action 可选 status / configure / spawn / add / assign / remove / control_agent（spec 按 action 强校验）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "action": {
+      "default": "status",
+      "description": "多工程师编组或单角色控制动作（spawn/configure/add 必须经玩家显式授权）",
+      "enum": [
+       "status",
+       "configure",
+       "spawn",
+       "add",
+       "assign",
+       "remove",
+       "control_agent"
+      ],
+      "type": "string"
+     },
+     "spec": {
+      "anyOf": [
+       {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "surface": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[status/configure/spawn/add/assign/remove] 目标表面名（留空默认当前激活表面）"
+         },
+         "roster": {
+          "anyOf": [
+           {
+            "type": "array",
+            "items": {
+             "type": "object",
+             "properties": {
+              "id": {
+               "anyOf": [
+                {
+                 "type": "string",
+                 "minLength": 1
+                },
+                {
+                 "type": "null"
+                }
+               ],
+               "description": "虚拟工程师 ID（留空自动编号）"
+              },
+              "role": {
+               "type": "string",
+               "enum": [
+                "builder",
+                "defender",
+                "logistics",
+                "explorer",
+                "custom"
+               ],
+               "description": "职能 builder/defender/logistics/explorer/custom（必填）"
+              },
+              "task": {
+               "anyOf": [
+                {
+                 "type": "string"
+                },
+                {
+                 "type": "null"
+                }
+               ],
+               "description": "任务描述"
+              },
+              "zone": {
+               "anyOf": [
+                {
+                 "type": "string"
+                },
+                {
+                 "type": "null"
+                }
+               ],
+               "description": "负责区域标签"
+              },
+              "area": {
+               "anyOf": [
+                {
+                 "type": "array",
+                 "items": {
+                  "type": "number"
+                 },
+                 "minItems": 4,
+                 "maxItems": 4
+                },
+                {
+                 "type": "null"
+                }
+               ],
+               "description": "负责矩形区域 [x0,y0,x1,y1]"
+              },
+              "surface": {
+               "anyOf": [
+                {
+                 "type": "string",
+                 "minLength": 1
+                },
+                {
+                 "type": "null"
+                }
+               ],
+               "description": "目标表面名（留空默认当前激活表面）"
+              },
+              "name": {
+               "anyOf": [
+                {
+                 "type": "string"
+                },
+                {
+                 "type": "null"
+                }
+               ],
+               "description": "工程师显示名"
+              },
+              "active": {
+               "anyOf": [
+                {
+                 "type": "boolean"
+                },
+                {
+                 "type": "null"
+                }
+               ],
+               "description": "启停开关（默认 true）"
+              },
+              "home": {
+               "anyOf": [
+                {
+                 "type": "array",
+                 "items": {
+                  "type": "number"
+                 },
+                 "minItems": 2,
+                 "maxItems": 2
+                },
+                {
+                 "type": "null"
+                }
+               ],
+               "description": "常驻基地坐标 [x, y]"
+              },
+              "position": {
+               "anyOf": [
+                {
+                 "type": "array",
+                 "items": {
+                  "type": "number"
+                 },
+                 "minItems": 2,
+                 "maxItems": 2
+                },
+                {
+                 "type": "null"
+                }
+               ],
+               "description": "生成坐标 [x, y]"
+              },
+              "x": {
+               "anyOf": [
+                {
+                 "type": "number"
+                },
+                {
+                 "type": "null"
+                }
+               ],
+               "description": "生成坐标 X（与 position 二选一）"
+              },
+              "y": {
+               "anyOf": [
+                {
+                 "type": "number"
+                },
+                {
+                 "type": "null"
+                }
+               ],
+               "description": "生成坐标 Y（与 position 二选一）"
+              }
+             },
+             "required": [
+              "role"
+             ],
+             "additionalProperties": false
+            },
+            "minItems": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[configure] 玩家指定的工程师花名册（必填，非空数组）; [spawn] 显式工程师花名册（与 count+role 二选一）"
+         },
+         "replace": {
+          "type": "boolean",
+          "description": "[configure] True 替换旧花名册，False 增量合并"
+         },
+         "count": {
+          "anyOf": [
+           {
+            "type": "integer",
+            "minimum": 1
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[spawn] 玩家显式要求开启的工程师数量（与 role 配套）"
+         },
+         "role": {
+          "anyOf": [
+           {
+            "type": "string",
+            "enum": [
+             "builder",
+             "defender",
+             "logistics",
+             "explorer",
+             "custom"
+            ]
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[spawn/assign] 职能 builder/defender/logistics/explorer/custom; [add] 职能 builder/defender/logistics/explorer/custom（必填）"
+         },
+         "task": {
+          "anyOf": [
+           {
+            "type": "string"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[spawn/add/assign] 任务描述"
+         },
+         "zone": {
+          "anyOf": [
+           {
+            "type": "string"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[spawn/add/assign] 负责区域标签"
+         },
+         "area": {
+          "anyOf": [
+           {
+            "type": "array",
+            "items": {
+             "type": "number"
+            },
+            "minItems": 4,
+            "maxItems": 4
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[spawn/add/assign] 负责矩形区域 [x0,y0,x1,y1]"
+         },
+         "agent_id": {
+          "anyOf": [
+           {
+            "type": "string"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[add/assign/remove] 目标虚拟工程师 ID（必填）; [control_agent] 要操作的工程师 id（默认主角色 main；实机 DeepSeek 会传这个键）"
+         },
+         "active": {
+          "anyOf": [
+           {
+            "type": "boolean"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[assign] 启停开关"
+         },
+         "agent_action": {
+          "anyOf": [
+           {
+            "type": "string",
+            "enum": [
+             "status",
+             "inventory",
+             "stop",
+             "set_home",
+             "rename",
+             "claim",
+             "release"
+            ]
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[control_agent] 单角色底层动作（默认 status），只能取枚举里的值"
+         },
+         "action": {
+          "anyOf": [
+           {
+            "type": "string",
+            "enum": [
+             "status",
+             "inventory",
+             "stop",
+             "set_home",
+             "rename",
+             "claim",
+             "release"
+            ]
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[control_agent] agent_action 的兼容别名"
+         },
+         "params": {
+          "anyOf": [
+           {
+            "type": "object"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "[control_agent] 动作参数。status / inventory / stop 无参数；set_home {position:{x,y}}；rename {name}；claim / release {job_id}。挖矿、手搓、搬运、补料都由 execute_plan / resume_jobs / supply_ports 自动完成，这里不提供"
+         }
+        }
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "description": "按 action 严格校验（未知键报错，*必填）：status={surface?}; configure={roster*, surface?, replace=false}; spawn={roster?, count?, role?, task?, zone?, area?, surface?}; add={agent_id*, role*, task?, zone?, area?, surface?}; assign={agent_id*, role?, task?, zone?, area?, active?, surface?}; remove={agent_id*, surface?}; control_agent={agent_action?, action?, params?, agent_id?}"
+     }
+    },
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "manage_engineersOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "chat_player",
+   "description": "在游戏聊天框向玩家汇报进度、缺口、选址或请玩家确认（简洁 2~4 行中文）。",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "message": {
+      "description": "发送到游戏聊天框的简洁中文消息（2~4 行以内）",
+      "minLength": 1,
+      "type": "string"
+     }
+    },
+    "required": [
+     "message"
+    ],
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "title": "Result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "chat_playerOutput",
+    "type": "object"
+   }
+  }
+ ]
+}

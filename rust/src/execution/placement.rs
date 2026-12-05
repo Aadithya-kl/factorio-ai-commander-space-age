@@ -1,0 +1,2088 @@
+use super::district;
+use crate::core::{BoxI, Error, Json, JsonExt, Result, Tile};
+use crate::geometry::{
+    bus_layout::{layout_diff, BusManager, Diff},
+    templates::{
+        base::{add, add1, make, Entity, Layout, Port, E, N, S, W},
+        production,
+    },
+};
+use crate::logistics::{base::{entlikes, Box4}, mining::Supplier, LogisticsContext};
+use crate::perception::scanner::{is_free_ch, Grid};
+use crate::rules::GameData;
+use crate::world::{ledgers::entities_to_asset_records, Plan, PlanStep, WorldTransaction};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+
+pub(super) const MAX_SLOT_OFFSET: i64 = district::MAX_DETOUR;
+const MAX_BLOCKED_LANE_RETRIES: usize = 16;
+
+fn blocked_trimmed_extension_lanes(
+    before: &crate::geometry::bus_layout::BusState,
+    pending: &Diff,
+    conflicts: &Json,
+) -> Vec<i64> {
+    let geom = before.geom();
+    let mut blocked = std::collections::BTreeSet::new();
+    for row in conflicts.list_of("conflicts") {
+        if row["reason"] != "ai_entity" {
+            continue;
+        }
+        let (Some(x), Some(y)) = (
+            row["x"].as_f64().map(|v| v.floor() as i64),
+            row["y"].as_f64().map(|v| v.floor() as i64),
+        ) else {
+            continue;
+        };
+        let tile = (x, y);
+        if !pending
+            .add
+            .iter()
+            .any(|e| e.role == "bus-lane" && e.tile() == tile && row["name"] == e.name)
+        {
+            continue;
+        }
+        let Some(lane) = before.lanes.iter().find(|ln| geom.lane_row(ln.index) == y) else {
+            continue;
+        };
+        if before.trimmed(lane) && x > before.key_end(lane) {
+            blocked.insert(lane.index);
+        }
+    }
+    blocked.into_iter().collect()
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Proposal {
+    pub step: PlanStep,
+    pub delta: WorldTransaction,
+    pub request: Json,
+}
+
+pub(crate) fn propose(
+    ctx: &LogisticsContext,
+    plan: &Plan,
+    step: &PlanStep,
+    label: &str,
+    mode: &str,
+) -> Result<Proposal> {
+    if step.kind == "robonet" {
+        return propose_depot_link(ctx, step, label, mode);
+    }
+    if matches!(step.kind.as_str(), "upgrade" | "modules") {
+        return super::evolution::placement(ctx, step, label, mode);
+    }
+    if step.kind == "retrofit_meter" {
+        return super::meters::placement(ctx, step, label, mode);
+    }
+    if step.kind == "retrofit_additive" {
+        return super::retrofits::placement(ctx, step, label, mode);
+    }
+    if matches!(step.kind.as_str(), "chemical_manifold" | "chemical_raw") {
+        if mode == "ghost" {
+            return Err(Error::Command("化工总管需要实体施工，不能用虚影确认管网".into()));
+        }
+        let surface = ctx.surface();
+        let mut staged = step.clone();
+        let mut placement = Diff { add: super::chemical_manifold::prepare(ctx, plan, &mut staged, mode)?, remove: vec![] };
+        let mut spec = request(ctx, &placement, &surface, label, mode);
+        let mut preflight = ctx.bridge().call("check_placement", spec.clone())?;
+        if mode == "instant" && preflight["preflight"]["exists"] == 0
+            && preflight.list_of("conflicts").iter().all(|row| row["name"] != "offshore-pump")
+            && super::terrain::fill_blocking_water(ctx, label, &mut preflight, &mut placement, false)?
+        {
+            spec = request(ctx, &placement, &surface, label, mode);
+            preflight = ctx.bridge().call("check_placement", spec.clone())?;
+        }
+        if preflight["preflight"]["conflict"] != 0 || preflight["preflight"]["exists"] != 0 {
+            return Err(Error::Command(format!("无法建造独立化工总管：{preflight}")));
+        }
+        let mut delta = WorldTransaction::new(label);
+        delta.upsert_assets = entities_to_asset_records(
+            &entlikes(&placement.add), "ai", &ctx.active_district_id(), label, label, false);
+        return Ok(Proposal { step: staged, delta, request: spec });
+    }
+    let data = ctx.data();
+    let surface = ctx.surface();
+    let id = ctx.active_district_id();
+    let mut next = step.clone();
+    let mut delta = WorldTransaction::new(label);
+    let mut mgr = if let Some(state) = ctx.bus_state(None) {
+        Some(BusManager::new(state, data.clone()))
+    } else {
+        None
+    };
+    let placement = match step.kind.as_str() {
+        "external_lane" => {
+            let bm = mgr
+                .as_mut()
+                .ok_or_else(|| Error::Command("请先初始化总线".into()))?;
+            let item = step.params.get("item").and_then(Json::as_str)
+                .ok_or_else(|| Error::Value("外部送料步骤缺少 item".into()))?;
+            let before = bm.full_layout()?;
+            bm.add_lane(
+                item,
+                step.params
+                    .get("rate")
+                    .and_then(Json::as_f64)
+                    .unwrap_or(step.rate),
+            )?;
+            let after = bm.full_layout()?;
+            district::bus_delta(ctx, bm, district::lease(ctx, bm, Some(&after))?, &mut delta)?;
+            layout_diff(&before, &after)
+        }
+        "landing_export" => {
+            let bm = mgr
+                .as_mut()
+                .ok_or_else(|| Error::Command("着陆台升级需要已有总线".into()))?;
+            let module_id = step.params.get("module_id").and_then(Json::as_str)
+                .ok_or_else(|| Error::Value("着陆台升级步骤缺少 module_id".into()))?;
+            let item = step.params.get("item").and_then(Json::as_str)
+                .ok_or_else(|| Error::Value("着陆台升级步骤缺少 item".into()))?;
+            let rate = step.params.get("rate").and_then(Json::as_f64).unwrap_or(0.5);
+            let inserter = step.params.get("inserter").and_then(Json::as_str).unwrap_or("inserter");
+            let pole = step.params.get("pole").and_then(Json::as_str).unwrap_or(&bm.state.pole);
+            let mut trial = BusManager::new(bm.state.clone(), data.clone());
+            let added = trial.add_landing_export(module_id, item, rate, inserter, pole)?;
+            let mut diff = added.diff;
+            if !diff.add.is_empty() || !diff.remove.is_empty() {
+                let mut checked = preflight(ctx, &mut diff, &surface, label, mode)?;
+                if mode == "instant" {
+                    let mut cliffs_left = 4;
+                    while let Some(conflicts) = &checked {
+                        if cliffs_left == 0 || !super::terrain::clear_blocking_cliffs(ctx, label, conflicts)? {
+                            break;
+                        }
+                        cliffs_left -= 1;
+                        checked = preflight(ctx, &mut diff, &surface, label, mode)?;
+                    }
+                    if let Some(conflicts) = &mut checked {
+                        if super::terrain::fill_blocking_water(ctx, label, conflicts, &mut diff, true)? {
+                            checked = preflight(ctx, &mut diff, &surface, label, mode)?;
+                        }
+                    }
+                }
+                if let Some(conflicts) = checked {
+                    return Err(Error::Command(format!(
+                        "着陆台 {module_id} 增补 {item} 卸货口预检冲突：{conflicts}"
+                    )));
+                }
+            }
+            next.module_id = Some(module_id.into());
+            district::bus_delta(ctx, &trial, district::lease(ctx, &trial, None)?, &mut delta)?;
+            diff
+        }
+        kind if super::power::is_generator_step(kind) || kind == "steam_source" =>
+            place_power(ctx, plan, step, &mut next, label, mode, &mut delta)?,
+        "head_smelting" => {
+            let mut lay=production::layout("smelting",&json!(step.params),&data)?;
+            for port in &mut lay.ports { port.external=true; }
+            let bus = mgr.as_mut().ok_or_else(|| Error::Command("车道头冶炼需要已有总线".into()))?;
+            let near = (bus.state.x0 as f64-36.0,bus.state.geom().slot_y() as f64+12.0);
+            let build_mode=crate::core::BuildMode::parse(mode).ok_or_else(|| Error::Value("施工模式无效".into()))?;
+            let placed=super::bootstrap::clear_site_mode(ctx,&lay,near,44,build_mode)?;
+            let (x,y,_,_)=placed.bbox();
+            let (lx,ly,_,_)=lay.bbox();
+            let key=format!("{}:{}",plan.id,step.id);
+            let placed=bus.add_detached(&lay,&key,"smelting",x-lx,y-ly,&[])?;
+            let mut diff = placed.diff;
+            if let Some(conflicts) = preflight(ctx, &mut diff, &surface, label, mode)? {
+                return Err(Error::Command(format!("车道头冶炼预检冲突 {conflicts}")));
+            }
+            next.module_id=Some(placed.module.id);
+            collect_ports(&mut next,&placed.module.ports,&placed.module.entities,ctx);
+            let state=district::lease(ctx,bus,None)?;
+            district::bus_delta(ctx,bus,state,&mut delta)?;
+            diff
+        }
+        "sa_ag_farm" if step.params.get("_field_outpost") == Some(&json!(true)) => {
+            place_gleba_farm(ctx, step, &mut next, label, mode)?
+        }
+        "detached_factory" => {
+            let mut layout = Layout::with_entities(serde_json::from_value(step.params["entities"].clone())?);
+            if let Some(ports) = step.params.get("_relative_ports") {
+                layout.ports = serde_json::from_value(ports.clone())?;
+            }
+            let near = ctx.perception.agent_center(Some(&surface), (0.0, 0.0));
+            let mode = crate::core::BuildMode::parse(mode).ok_or_else(|| Error::Command("施工模式无效".into()))?;
+            let placed = super::bootstrap::clear_site_mode(ctx, &layout, near, 80, mode)?;
+            collect_ports(&mut next, &placed.ports, &placed.entities, ctx);
+            let (x, y, _, _) = placed.bbox();
+            next.params.insert("_at".into(), json!([x,y]));
+            Diff { add: placed.entities, remove: vec![] }
+        }
+        "belt_link" => route_belt_link(ctx, plan, step, label, mode)?,
+        "pad_unloader" => place_pad_unloader(ctx, step, &mut next, label, mode)?,
+        "rail_tank" => {
+            let bus = mgr.as_mut().ok_or_else(|| Error::Command("请先初始化总线".into()))?;
+            let layout = production::layout(&step.kind, &json!(step.params), &data)?;
+            let (x, y) = (bus.state.x0, bus.state.b + 28);
+            let grid = ctx.scan_grid(x - 48, y, x + 98, y + 50)?;
+            let (_, banned) = ctx.zones()?;
+            let (width, height) = layout.size();
+            let mut sites = Vec::new();
+            for dx in (-48..=96-width).step_by(4) {
+                for dy in (0..=48-height).step_by(4) {
+                    sites.push((dx * dx + dy * dy, (x + dx, y + dy)));
+                }
+            }
+            sites.sort_unstable();
+            let id = format!("{}:{}", plan.id, step.id);
+            let mut proposal = None;
+            let mut last_error = None;
+            let poles: Vec<_> = bus.full_layout()?.entities.into_iter()
+                .filter(|e| data.poles.contains_key(&e.name)).collect();
+            for (_, at) in sites {
+                let moved = layout.moved(at.0, at.1);
+                let occupied: HashSet<_> = moved.entities.iter().flat_map(Entity::tiles)
+                    .chain(moved.ports.iter().map(|port| port.outside()))
+                    .collect();
+                if occupied.iter().any(|&tile| !crate::perception::scanner::is_site_free_ch(grid.at(tile))
+                    || crate::logistics::base::is_tile_in_boxes(tile, &banned)) {
+                    continue;
+                }
+                let mut wires = Vec::new();
+                if let Some(pole) = moved.entities.iter().find(|e| data.poles.contains_key(&e.name)) {
+                    if let Some(nearest) = poles.iter().min_by_key(|e|
+                        (e.x - pole.x).pow(2) + (e.y - pole.y).pow(2)) {
+                        let wire = data.poles[&nearest.name].wire_distance;
+                        match ctx.pole_line(nearest.tile(), pole.tile(), &pole.name, Some(&occupied), 24, Some(wire)) {
+                            Ok(line) => wires = line,
+                            Err(error) => {
+                                last_error = Some(error.to_string());
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let mut trial = BusManager::new(bus.state.clone(), data.clone());
+                let result = match trial.add_detached(&layout, &id, "fluid_tank", at.0, at.1, &wires) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        last_error = Some(error.to_string());
+                        continue;
+                    }
+                };
+                let mut diff = result.diff;
+                match preflight(ctx, &mut diff, &surface, label, mode)? {
+                    None => {
+                        collect_ports(&mut next, &result.module.ports, &result.module.entities, ctx);
+                        next.module_id = Some(result.module.id);
+                        district::bus_delta(ctx, &trial, district::lease(ctx, &trial, None)?, &mut delta)?;
+                        proposal = Some(diff);
+                        break;
+                    }
+                    Some(conflict) => last_error = Some(conflict.to_string()),
+                }
+            }
+            proposal.ok_or_else(|| Error::Command(format!(
+                "总线外找不到流体接收罐的施工空位：{}",
+                last_error.unwrap_or_else(|| "候选地块被占用或不可建造".into())
+            )))?
+        }
+        "defense" | "standalone" => {
+            let layout = Layout::with_entities(serde_json::from_value(step.params["entities"].clone())?);
+            let banned = ctx.zones()?.1;
+            if layout.entities.iter().any(|e| e.tiles().any(|t| crate::logistics::base::is_tile_in_boxes(t, &banned))) {
+                return Err(Error::Command("施工实体进入 [NO_AI] 禁建区".into()));
+            }
+            Diff { add: layout.entities, remove: vec![] }
+        }
+        _ => {
+            if step.kind == "landing" {
+                let pads = ctx.bridge().call("landing_pads", json!({"surface":surface}))?;
+                if !pads.list_of("pads").is_empty() {
+                    return Err(Error::Command("此星球已有货运着陆台，未执行新着陆台施工".into()));
+                }
+            }
+            let mut layout = production::layout(&step.kind, &json!(step.params), &data)?;
+            translate_refs(&mut layout, plan, step);
+            let supply = plan.steps.iter().find(|s| s.kind == "mining" && s.params["for"] == step.id);
+            let bm = mgr
+                .as_mut()
+                .ok_or_else(|| Error::Command("请先初始化总线".into()))?;
+            if step.kind == "depot" && step.params.get("mall") != Some(&json!(true)) {
+                adjust_shared_depot_robot_gate(&mut layout, &bm.state);
+            }
+            if crate::rules::surface_ctx::canonical_planet(&surface) == "aquilo"
+                && bm.state.lanes.is_empty()
+                && bm.state.modules.is_empty()
+            {
+                bm.state.aquilo_heat = true;
+                bm.state.corridor = bm.state.corridor.max(8);
+            }
+            let mut last: Option<(i64, Json)> = None;
+            let mut chosen = None;
+            let mut repaired = 0;
+            let mut blocked_lanes: HashSet<i64> = HashSet::new();
+            let mut lane_avoid_retries: usize = 0;
+            let mut original_bus = None;
+            let mut cliff_clearances_left = 4;
+            let mut filled_water = false;
+            let mut surveyed_depot_water = false;
+            let mut offset = 0;
+            let mut nest_slots = Vec::new();
+            let mut last_nest = None;
+            let mut beyond_trunks = None;
+            let mut trunk_retries = 0;
+            // Slots freed between modules (e.g. by demolish_module) are tried first; one
+            // that does not work out is skipped, and placement continues east as before.
+            let mut holes = bm.free_slots(&bm.state, layout.size().0);
+            holes.reverse();
+            loop {
+                crate::core::taskctl::checkpoint()?;
+                let hole = holes.pop();
+                let (x, beyond_trunk) = match hole {
+                    Some(x) => (x, false),
+                    None if offset <= MAX_SLOT_OFFSET => {
+                        let (width, depth) = layout.size();
+                        let first = bm.next_slot_x(&bm.state, width);
+                        if offset == 0 {
+                            if matches!(step.kind.as_str(), "lab_chain" | "sa_biolab") {
+                                if let Err(reason) = district::room_east(ctx, &id, &bm.state, &[width], depth)? {
+                                    return Err(Error::Named("PlacementError".into(),
+                                        format!("工业区 {id} 无法扩建实验室：{reason}")));
+                                }
+                            }
+                            nest_slots = super::terrain::nest_blocked_slots(
+                                ctx, &bm.state, first, width, depth, MAX_SLOT_OFFSET + 1,
+                            );
+                        }
+                        offset += 1;
+                        if let Some(reason) = &nest_slots[(offset - 1) as usize] {
+                            last_nest = Some(reason.clone());
+                            if offset > MAX_SLOT_OFFSET && trunk_retries < 4 {
+                                if let Some((x, conflicts)) = &last {
+                                    beyond_trunks = super::terrain::slot_after_belt_trunks(ctx, *x, conflicts);
+                                }
+                            }
+                            continue;
+                        }
+                        (first + offset - 1, false)
+                    }
+                    None => match beyond_trunks.take() {
+                        Some(x) => {
+                            trunk_retries += 1;
+                            let (width, depth) = layout.size();
+                            if let Some(reason) = super::terrain::nests_near(ctx, &bm.state, x, x + width, depth)? {
+                                last_nest = Some(reason);
+                                continue;
+                            }
+                            (x, true)
+                        }
+                        None => break,
+                    },
+                };
+                let mut trial = BusManager::new(bm.state.clone(), data.clone());
+                let key = format!("{}:{}", plan.id, step.id);
+                let result = match trial.add_module_avoiding(&layout, Some(&key), &step.kind, Some(x), &blocked_lanes) {
+                    Err(_) if hole.is_some() || beyond_trunk => continue,
+                    other => other?,
+                };
+                let installed = Layout::with_entities(result.module.entities.clone());
+                let lease = match district::lease(ctx, &trial, Some(&installed)) {
+                    Err(_) if hole.is_some() || beyond_trunk => continue,
+                    other => other?,
+                };
+                // A crossing added during a placement retry also changes
+                // earlier lanes. Compare against the actual starting layout.
+                let mut placement = match &original_bus {
+                    Some(before) => layout_diff(before, &trial.full_layout()?),
+                    None => result.diff,
+                };
+                let pre = if let Some(failure) = preflight_mining_ports(
+                    ctx, supply, &result.module.ports, &surface, label, mode,
+                )? {
+                    Some(failure)
+                } else {
+                    let early_depot = step.kind == "depot" && !surveyed_depot_water;
+                    let permit_fill = (offset > MAX_SLOT_OFFSET || early_depot) && !filled_water;
+                    let mut checked = preflight(ctx, &mut placement, &surface, label, mode)?;
+                    if mode == "instant" && hole.is_none() {
+                        while let Some(conflicts) = &checked {
+                            if cliff_clearances_left == 0
+                                || !super::terrain::clear_blocking_cliffs(ctx, label, conflicts)?
+                            {
+                                break;
+                            }
+                            // Removing a cliff can reshape its neighbor and expose
+                            // another obstruction in the same placement.
+                            cliff_clearances_left -= 1;
+                            checked = preflight(ctx, &mut placement, &surface, label, mode)?;
+                        }
+                        if let Some(conflicts) = &mut checked {
+                            let count = conflicts["preflight"]["conflict"].as_u64().unwrap_or(0);
+                            let aquilo_meltable = !filled_water
+                                && crate::rules::surface_ctx::canonical_planet(&surface) == "aquilo"
+                                && ctx.tech().recipe_enabled("concrete")
+                                && conflicts.list_of("conflicts").iter().any(|row| {
+                                    matches!(row["reason"].as_str(), Some("meltable" | "water"))
+                                });
+                            if aquilo_meltable || (permit_fill && (offset > MAX_SLOT_OFFSET || count > 40)) {
+                                surveyed_depot_water = true;
+                                if super::terrain::fill_blocking_water(ctx, label, conflicts, &mut placement, true)? {
+                                    filled_water = true;
+                                    checked = preflight(ctx, &mut placement, &surface, label, mode)?;
+                                }
+                            }
+                        }
+                    }
+                    checked
+                };
+                if hole.is_some() && pre.is_some() {
+                    continue;
+                }
+                match pre {
+                    None => {
+                        if step.kind == "depot" {
+                            stage_depot_grants(step, &mut next, &mut trial, &result.module.id, mode)?;
+                        }
+                        next.module_id = Some(result.module.id);
+                        let mut ports = result.module.ports;
+                        for port in &mut ports {
+                            port.external |= result.module.external.contains(&port.name);
+                        }
+                        if step.kind == "chemical_cell" {
+                            if mode == "ghost" {
+                                return Err(Error::Command("化工流体口需要实体施工，不能用虚影确认管网".into()));
+                            }
+                            super::chemical_network::stage_stubs(&mut next, &ports, &installed.entities, &data)?;
+                        }
+                        collect_ports(&mut next, &ports, &placement.add, ctx);
+                        district::bus_delta(ctx, &trial, lease, &mut delta)?;
+                        chosen = Some(placement);
+                        break;
+                    }
+                    Some(conflicts) => {
+                        let mut retried_gap = false;
+                        if repaired < 4 {
+                            let gaps = super::terrain::narrow_gaps(ctx, &bm.state, &trial.state, &conflicts)?;
+                            let lane_gaps = if gaps.is_empty() {
+                                super::terrain::pipe_lane_gaps(ctx, &trial, &placement, &conflicts)
+                            } else {
+                                Default::default()
+                            };
+                            if !gaps.is_empty() || !lane_gaps.is_empty() {
+                                if original_bus.is_none() {
+                                    original_bus = Some(bm.full_layout()?);
+                                }
+                                for (a,b) in gaps {
+                                    bm.reserve(a-1,b+2)?;
+                                    bm.state.gaps.retain(|&(c,d)| d < a || b < c);
+                                    bm.state.gaps.push((a,b));
+                                }
+                                bm.state.gaps.sort_unstable();
+                                for (lane, gaps) in lane_gaps {
+                                    let windows = bm.state.lane_gaps.entry(lane).or_default();
+                                    windows.extend(gaps);
+                                    windows.sort_unstable();
+                                    windows.dedup();
+                                }
+                                repaired += 1;
+                                offset = 0;
+                                retried_gap = true;
+                            }
+                        }
+                        if !retried_gap && lane_avoid_retries < MAX_BLOCKED_LANE_RETRIES {
+                            let newly_blocked: Vec<i64> =
+                                blocked_trimmed_extension_lanes(&bm.state, &placement, &conflicts)
+                                    .into_iter()
+                                    .filter(|lane| blocked_lanes.insert(*lane))
+                                    .collect();
+                            if !newly_blocked.is_empty() {
+                                lane_avoid_retries += 1;
+                                offset = 0;
+                                last = Some((x, conflicts));
+                                continue;
+                            }
+                        }
+                        if offset > MAX_SLOT_OFFSET && trunk_retries < 4 {
+                            beyond_trunks = super::terrain::slot_after_belt_trunks(ctx, x, &conflicts);
+                        }
+                        last = Some((x, conflicts));
+                    }
+                }
+            }
+            chosen.ok_or_else(|| {
+                Error::Named("PlacementError".into(), format!(
+                    "找不到 {} 的施工空位：{}",
+                    step.id,
+                    last.map(|(_, value)| value.to_string()).or(last_nest)
+                        .unwrap_or_else(|| "没有可用位置".into())
+                ))
+            })?
+        }
+    };
+    let specs = request(ctx, &placement, &surface, label, mode);
+    let mut existing = district::store(ctx)?.with_snapshot(Some(&surface), |snap| {
+        snap.asset_ledger().ai_asset_ids_at_tiles(
+            &placement
+                .remove
+                .iter()
+                .flat_map(Entity::tiles)
+                .collect::<Vec<_>>(),
+        )
+    })?;
+    existing.sort();
+    existing.dedup();
+    delta.remove_assets = existing;
+    delta.upsert_assets =
+        entities_to_asset_records(&entlikes(&placement.add), "ai", &id, label, label, false);
+    Ok(Proposal {
+        step: next,
+        delta,
+        request: specs,
+    })
+}
+
+fn stage_depot_grants(
+    step: &PlanStep, next: &mut PlanStep, bus: &mut BusManager, depot: &str, mode: &str,
+) -> Result<()> {
+    let Some(grants) = step.params.get("_grants").and_then(Json::as_object) else { return Ok(()); };
+    if grants.is_empty() { return Ok(()); }
+    if mode == "ghost" {
+        return Err(Error::Command("追加补给站定额需要先完成实体建造".into()));
+    }
+    let mut updates = Vec::new();
+    let mut used = HashSet::new();
+    for (lane, n) in grants {
+        let index = lane.parse::<i64>().map_err(|_| Error::Value("补给站定额车道编号无效".into()))?;
+        let increase = n.as_i64().filter(|value| *value > 0)
+            .ok_or_else(|| Error::Value("补给站定额增加量无效".into()))?;
+        let invalid = || Error::Command(format!("补给站没有接到车道 {lane} 的原有定额产线"));
+        let occupied = bus.state.lanes.iter().find(|row| row.index == index && row.quota)
+            .ok_or_else(invalid)?;
+        if !bus.state.taps.iter().any(|tap| tap.lane == index && tap.module == depot) {
+            return Err(invalid());
+        }
+        let mut sources = bus.state.feeds.iter().filter(|feed| feed.lane == index && feed.c == occupied.fc);
+        let source = sources.next().filter(|_| sources.next().is_none()).ok_or_else(invalid)?.module.clone();
+        let item = occupied.item.clone();
+        if !used.insert(source.clone()) {
+            return Err(Error::Value("补给站试图多次追加同一产线的定额".into()));
+        }
+        let quota = bus.state.module_mut(&source).and_then(|record| record.info.get_mut("quota"))
+            .filter(|quota| quota["item"] == item && quota["const"].is_array())
+            .ok_or_else(invalid)?;
+        let expected = quota["grant"].as_i64().filter(|&n|i32::try_from(n).is_ok())
+            .ok_or_else(invalid)?;
+        let target = expected.checked_add(increase).filter(|&n|i32::try_from(n).is_ok())
+            .ok_or_else(|| Error::Value("补给站追加后的定额超出组合器范围".into()))?;
+        updates.push(json!({"c":quota["const"],"i":item,"expected":expected,"target":target}));
+        quota["grant"] = json!(target);
+    }
+    next.params.insert("_quota_updates".into(),json!(updates));
+    Ok(())
+}
+
+/// Stage a depot network extension without marking it linked until the regular
+/// construction journal has settled the job and committed this transaction.
+fn propose_depot_link(
+    ctx: &LogisticsContext,
+    step: &PlanStep,
+    label: &str,
+    mode: &str,
+) -> Result<Proposal> {
+    use crate::geometry::templates::platform::ROBOPORT;
+
+    if mode == "ghost" {
+        return Err(Error::Command("Depot linkage requires constructed roboports, not ghosts".into()));
+    }
+    let surface = ctx.surface();
+    let district_id = ctx.active_district_id();
+    let data = ctx.data();
+    let depot_id = step.params.get("depot").and_then(Json::as_str)
+        .ok_or_else(|| Error::Value("Depot link step is missing its depot".into()))?;
+    let entities: Vec<Entity> = serde_json::from_value(step.params["entities"].clone())?;
+    let is_aquilo = crate::rules::surface_ctx::canonical_planet(&surface) == "aquilo";
+    if !entities.iter().any(|e| e.name == ROBOPORT) || entities.iter().any(|e| {
+        let allowed_heat = is_aquilo && e.name == "heat-pipe";
+        (!allowed_heat && e.role != "robonet")
+            || (e.name != ROBOPORT && !data.poles.contains_key(&e.name) && !allowed_heat)
+    }) {
+        return Err(Error::Value("Depot link must contain roboports and only their power poles".into()));
+    }
+    let banned = ctx.zones()?.1;
+    if entities.iter().any(|e| {
+        e.tiles().any(|t| crate::logistics::base::is_tile_in_boxes(t, &banned))
+    }) {
+        return Err(Error::Command("Depot link intersects a [NO_AI] area".into()));
+    }
+
+    let state = ctx.bus_state(None)
+        .ok_or_else(|| Error::Command("Depot link needs an existing bus".into()))?;
+    let mut bus = BusManager::new(state, data);
+    let depot = bus.state.modules.iter_mut().find(|m| m.id == depot_id
+        && matches!(m.kind.as_str(), "depot" | "export_depot")
+        && m.info.get("mall") != Some(&Json::Bool(true)))
+        .ok_or_else(|| Error::Command(format!("Depot {depot_id} no longer exists in {district_id}")))?;
+    depot.entities.extend(entities.iter().cloned());
+    let mut diff = Diff { add: entities, remove: vec![] };
+    let mut specs = request(ctx, &diff, &surface, label, mode);
+    let mut check = ctx.bridge().call("check_placement", specs.clone())?;
+    if mode == "instant" && step.params.get("allow_landfill") == Some(&json!(true))
+        && check["preflight"]["exists"] == 0
+        && super::terrain::fill_blocking_water(ctx, label, &mut check, &mut diff, false)?
+    {
+        specs = request(ctx, &diff, &surface, label, mode);
+        check = ctx.bridge().call("check_placement", specs.clone())?;
+    }
+    if check["preflight"]["conflict"] != 0 || check["preflight"]["exists"] != 0 || !check.list_of("conflicts").is_empty() {
+        return Err(Error::Command(format!("Depot link placement is blocked: {check}")));
+    }
+
+    let mut next = step.clone();
+    next.module_id = Some(depot_id.into());
+    let mut delta = WorldTransaction::new(label);
+    // This can be far outside the bus: update its ownership, not its bounds.
+    district::bus_delta(ctx, &bus, district::lease(ctx, &bus, None)?, &mut delta)?;
+    delta.upsert_assets =
+        entities_to_asset_records(&entlikes(&diff.add), "ai", &district_id, depot_id, label, false);
+    Ok(Proposal { step: next, delta, request: specs })
+}
+
+pub(super) fn request(ctx: &LogisticsContext, diff: &Diff, surface: &str, label: &str, mode: &str) -> Json {
+    let remove: Vec<_> = diff
+        .remove
+        .iter()
+        .map(|e| {
+            json!([
+                [e.x as f64 + 0.1, e.y as f64 + 0.1],
+                [(e.x + e.w) as f64 - 0.1, (e.y + e.h) as f64 - 0.1]
+            ])
+        })
+        .collect();
+    json!({"entities":ctx.to_specs(&diff.add),"remove_ai":remove,"label":label,"mode":mode,"surface":surface,"atomic":true})
+}
+
+fn preflight_mining_ports(
+    ctx: &LogisticsContext,
+    supply: Option<&PlanStep>,
+    ports: &[Port],
+    surface: &str,
+    label: &str,
+    mode: &str,
+) -> Result<Option<Json>> {
+    let Some(supply) = supply else { return Ok(None) };
+    let data = ctx.data();
+    let belt = supply.params["belt"].as_str().unwrap_or("transport-belt");
+    let selected = supply.params["ports"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut add = Vec::new();
+    for port in ports.iter().filter(|p| p.kind == "in"
+        && selected.iter().any(|v| v.as_str() == Some(p.name.as_str())))
+    {
+        let target = port.outside();
+        add.push(make(&data, belt, target.0, target.1, port.d)?);
+        if port.items.len() == 2 {
+            for turn in [4, 12] {
+                let (x, y) = add1(target, (port.d + turn) % 16);
+                add.push(make(&data, belt, x, y, (port.d + 16 - turn) % 16)?);
+            }
+        }
+    }
+    if add.is_empty() {
+        return Ok(None);
+    }
+    let probes = Diff { add, remove: vec![] };
+    let mut response = ctx.bridge().call("check_placement", request(ctx, &probes, surface, label, mode))?;
+    if response["preflight"]["conflict"] == 0 {
+        return Ok(None);
+    }
+    response["stage"] = json!("mining_port_approach");
+    Ok(Some(response))
+}
+
+fn preflight(
+    ctx: &LogisticsContext,
+    diff: &mut Diff,
+    surface: &str,
+    label: &str,
+    mode: &str,
+) -> Result<Option<Json>> {
+    if diff.add.is_empty() && diff.remove.is_empty() {
+        return Ok(None);
+    }
+    let sample = ctx
+        .bridge()
+        .call("check_placement", request(ctx, diff, surface, label, mode))?;
+    if sample["preflight"]["conflict"] == 0 {
+        return Ok(None);
+    }
+    let moved = move_blocking_poles(ctx, diff, sample.list_of("conflicts"))?;
+    let opened = open_blocking_walls(diff, sample.list_of("conflicts"));
+    if !moved && !opened {
+        return Ok(Some(sample));
+    }
+    let sample = ctx
+        .bridge()
+        .call("check_placement", request(ctx, diff, surface, label, mode))?;
+    Ok((sample["preflight"]["conflict"] != 0).then_some(sample))
+}
+
+/// Most wall tiles one placement may open. A belt crossing a wall line needs
+/// one or two; more than this means the module itself sits on the perimeter,
+/// and the slot search should look elsewhere instead.
+const MAX_OPENED_WALL_TILES: usize = 8;
+
+/// Defensive walls are the one kind of AI-built blocker the router can neither
+/// bridge nor relocate, so a supply belt that has to cross the perimeter used
+/// to fail the whole step. Queue just the blocking wall tiles for removal (the
+/// bridge only ever removes AI-registered entities); the turrets behind the
+/// wall still cover the gap.
+pub(super) fn open_blocking_walls(diff: &mut Diff, conflicts: &[Json]) -> bool {
+    let mut walls: Vec<(i64, i64, String)> = conflicts
+        .iter()
+        .filter(|row| {
+            row["reason"] == "ai_entity" && matches!(row["what"].as_str(), Some("stone-wall" | "gate"))
+        })
+        .filter_map(|row| {
+            let x = row["at"]["x"].as_f64()?.floor() as i64;
+            let y = row["at"]["y"].as_f64()?.floor() as i64;
+            Some((x, y, row["what"].as_str()?.to_string()))
+        })
+        .collect();
+    walls.sort();
+    walls.dedup();
+    if walls.is_empty() || walls.len() > MAX_OPENED_WALL_TILES {
+        return false;
+    }
+    let before = diff.remove.len();
+    for (x, y, name) in walls {
+        if !diff.remove.iter().any(|e| e.name == name && e.x == x && e.y == y) {
+            diff.remove.push(Entity::new(&name, x, y, 1, 1, 0));
+        }
+    }
+    diff.remove.len() > before
+}
+
+pub(super) fn move_blocking_poles(
+    ctx: &LogisticsContext, diff: &mut Diff, conflicts: &[Json],
+) -> Result<bool> {
+    let data = ctx.data();
+    let conflicts: Vec<_> = conflicts.iter().filter(|row| {
+        row["reason"] == "ai_entity"
+            && row["what"].as_str().is_some_and(|name| data.poles.contains_key(name))
+    }).cloned().collect();
+    if conflicts.is_empty() {
+        return Ok(false);
+    }
+    let mut moved = IndexMap::new();
+    let mut removed = Vec::new();
+    Supplier::new(ctx.clone())?.absorb_conflicts(
+        &conflicts,
+        &mut Default::default(),
+        &mut moved,
+        &mut removed,
+        &mut HashSet::new(),
+        &diff.add,
+    )?;
+    let banned = ctx.zones()?.1;
+    moved.retain(|&old, pole| {
+        !crate::logistics::base::is_tile_in_boxes(old, &banned)
+            && !pole.tiles().any(|t| crate::logistics::base::is_tile_in_boxes(t, &banned))
+    });
+    let changed = !moved.is_empty();
+    for (old, pole) in moved {
+        diff.remove.push(Entity::new(
+            &pole.name, old.0, old.1, pole.w, pole.h, pole.d,
+        ));
+        diff.add.push(pole);
+    }
+    Ok(changed)
+}
+
+fn translate_refs(lay: &mut Layout, plan: &Plan, step: &PlanStep) {
+    for (key, value) in &step.params {
+        let Some(field) = key.strip_prefix('_') else {
+            continue;
+        };
+        match field {
+            "lane_key" | "tap_keys" | "to_end" | "meter_rate" | "quota" | "no_meter" | "protect_quota_inputs" | "share_inputs" => {
+                lay.info.insert(field.into(), value.clone());
+            }
+            "feed_to" | "tap_from" => {
+                let convert = |node: &Json| {
+                    if let Some(source) = node["step"].as_str() {
+                        plan.step(source)
+                            .and_then(|s| s.module_id.as_ref())
+                            .map(|id| json!({"module":id}))
+                    } else {
+                        Some(node.clone())
+                    }
+                };
+                if field == "feed_to" {
+                    if let Some(value) = convert(value) {
+                        lay.info.insert(field.into(), value);
+                    }
+                } else if let Some(obj) = value.as_object() {
+                    let mapped: crate::core::Map = obj
+                        .iter()
+                        .filter_map(|(k, v)| Some((k.clone(), convert(v)?)))
+                        .collect();
+                    lay.info.insert(field.into(), Json::Object(mapped));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn adjust_shared_depot_robot_gate(
+    layout: &mut Layout,
+    bus: &crate::geometry::bus_layout::BusState,
+) {
+    let existing: i64 = bus
+        .modules
+        .iter()
+        .filter(|m| m.kind == "depot" && m.info.get("mall") != Some(&Json::Bool(true)))
+        .filter_map(|m| m.info.get("robots").and_then(Json::as_i64))
+        .filter(|&n| n > 0)
+        .sum();
+    if existing <= 0 {
+        return;
+    }
+    for entity in &mut layout.entities {
+        if entity.filter.as_deref() == Some(crate::geometry::templates::platform::ROBOT) {
+            if let Some((_, _, sig, limit)) = &mut entity.gate {
+                if sig == "signal-Y" && *limit > 0 {
+                    *limit += existing;
+                }
+            }
+        }
+    }
+}
+
+fn collect_ports(
+    step: &mut PlanStep,
+    ports: &[crate::geometry::templates::base::Port],
+    entities: &[Entity],
+    ctx: &LogisticsContext,
+) {
+    let external:Vec<_>=ports.iter().filter(|p|p.external).map(|p|
+        json!({"port":p.name,"kind":p.kind,"items":p.items,"tile":p.tile(),"at":p.outside(),"d":p.d,"rate":p.rate,"split":p.split})).collect();
+    step.params.insert("_ports".into(), json!(external));
+    let anchors: Vec<Tile> = entities
+        .iter()
+        .filter(|e| ctx.data().poles.contains_key(&e.name))
+        .map(Entity::tile)
+        .collect();
+    step.params.insert("_anchors".into(), json!(anchors));
+}
+
+fn place_power(
+    ctx: &LogisticsContext,
+    plan: &Plan,
+    step: &PlanStep,
+    next: &mut PlanStep,
+    label: &str,
+    mode: &str,
+    delta: &mut WorldTransaction,
+) -> Result<Diff> {
+    let data = ctx.data();
+    let template = production::layout(&step.kind, &json!(step.params), &data)?;
+    let steam = step.kind == "power";
+    let mut layouts = Vec::new();
+    let orientations = if steam { 4 } else { 1 };
+    for rotation in 0..orientations {
+        let layout = template.rotated(rotation)?;
+        let (left, top, _, _) = layout.bbox();
+        layouts.push(layout.moved(-left, -top));
+    }
+    let surface = ctx.surface();
+    let (x, y) = ctx.bus_state(None).map(|bus| (bus.x0, bus.b)).unwrap_or_else(|| {
+        let (x, y) = ctx.perception.agent_center(Some(&surface), (0.0, 0.0));
+        (x.floor() as i64, y.floor() as i64)
+    });
+    let (_, banned) = ctx.zones()?;
+    let districts = ctx.with_snap(|snap| {
+        snap.spatial.districts.values().map(|district| district.bounds).collect::<Vec<_>>()
+    }).unwrap_or_default();
+    let factory = super::planning::factory_power_reservation(ctx, plan, &data)?;
+    let can_overlay_ice = mode == "instant"
+        && crate::rules::surface_ctx::canonical_planet(&surface) == "aquilo"
+        && ctx.tech().recipe_enabled("concrete");
+    let can_pave_ocean = can_overlay_ice && ctx.tech().recipe_enabled("ice-platform");
+    let radii: &[i64] = if factory.is_some() || steam { &[96, 176, 256, 384] } else { &[96, 176, 256] };
+    let ocean_modes: &[bool] = if can_pave_ocean { &[false, true] } else { &[false] };
+    let mut best: Option<((bool, i64, usize), Layout)> = None;
+    let mut checked = HashSet::new();
+    for &allow_ocean in ocean_modes {
+        for &radius in radii {
+            let mut grid = ctx.scan_grid(x - radius, y - radius, x + radius, y + radius)?;
+            if allow_ocean {
+                for cell in grid.cells.iter_mut().filter(|c| **c == b'I') {
+                    *cell = b'M';
+                }
+            }
+            let edge = radius - 8;
+            let mut shortlist = BinaryHeap::new();
+            for (rotation, layout) in layouts.iter().enumerate() {
+                let (w, h) = layout.size();
+                for dx in -edge..edge - w {
+                    for dy in -edge..edge - h {
+                        let at = (x + dx, y + dy);
+                        if checked.contains(&(rotation, at)) { continue; }
+                        let footprint = BoxI::new(at.0, at.1, at.0 + w, at.1 + h);
+                        if factory.is_some_and(|area| area.overlaps(&footprint.expanded(1))) {
+                            continue;
+                        }
+                        let in_production_area = steam
+                            && districts.iter().any(|district| district.overlaps(&footprint));
+                        let score = (in_production_area, dx * dx + dy * dy, rotation);
+                        let candidate = (score, at);
+                        if best.as_ref().is_some_and(|(previous, _)| score >= *previous)
+                            || shortlist.len() == 32 && shortlist.peek().is_some_and(|worst| candidate >= *worst)
+                        {
+                            continue;
+                        }
+                        if power_fits_at(layout, at, &grid, &banned, can_overlay_ice) {
+                            shortlist.push(candidate);
+                            if shortlist.len() > 32 { shortlist.pop(); }
+                        }
+                    }
+                }
+            }
+            for (score, at) in shortlist.into_sorted_vec() {
+                crate::core::taskctl::checkpoint()?;
+                let rotation = score.2;
+                checked.insert((rotation, at));
+                let moved = layouts[rotation].moved(at.0, at.1);
+                let mut preflight = ctx.bridge().call("check_placement", json!({
+                    "surface":surface,"mode":mode,"entities":ctx.to_specs(&moved.entities),"atomic":true,
+                }))?;
+                if can_overlay_ice
+                    && preflight["preflight"]["exists"] == 0
+                    && preflight["preflight"]["conflict"] != 0
+                    && !preflight.list_of("conflicts").is_empty()
+                    && preflight.list_of("conflicts").iter().all(|row| {
+                        let r = row["reason"].as_str();
+                        (r == Some("meltable") || (allow_ocean && r == Some("water")))
+                            && row["name"] != "offshore-pump"
+                    })
+                {
+                    let mut diff = Diff { add: moved.entities.clone(), remove: vec![] };
+                    if super::terrain::fill_blocking_water(ctx, label, &mut preflight, &mut diff, false)? {
+                        preflight = ctx.bridge().call("check_placement", json!({
+                            "surface":surface,"mode":mode,"entities":ctx.to_specs(&moved.entities),"atomic":true,
+                        }))?;
+                    }
+                }
+                let p = &preflight["preflight"];
+                let valid = p["ok"].as_u64().unwrap_or(0) + p["clearable"].as_u64().unwrap_or(0);
+                if valid == moved.entities.len() as u64 && p["conflict"] == 0 {
+                    best = Some((score, moved));
+                    break;
+                }
+            }
+            if best.as_ref().is_some_and(|((in_production_area, _, _), _)| !in_production_area) { break; }
+        }
+        if best.is_some() { break; }
+    }
+    let (_, moved) = best.ok_or_else(|| {
+        let note = if factory.is_some() { "（已预留本计划的总线与产线扩建位置）" } else { "" };
+        Error::Command(format!("({x},{y}) 附近找不到可施工的发电位置{note}"))
+    })?;
+    collect_ports(next, &moved.ports, &moved.entities, ctx);
+    let at = if steam {
+        let pump = moved.entities.iter().find(|entity| entity.name == "offshore-pump")
+            .ok_or_else(|| Error::Command("蒸汽电站布局缺少抽水泵".into()))?;
+        next.params.insert("_dir".into(), json!(pump.d));
+        pump.tile()
+    } else {
+        let (x, y, _, _) = moved.bbox();
+        (x, y)
+    };
+    next.params.insert("_at".into(), json!(at));
+    if let Some(mw) = moved.info.get("max_mw").and_then(Json::as_f64)
+        .or_else(|| moved.info.get("avg_kw").and_then(Json::as_f64).map(|kw| kw / 1000.0))
+    {
+        if mode != "ghost" {
+            delta.upsert_generators_mw.insert(label.into(), mw);
+        }
+    }
+    Ok(Diff {
+        add: moved.entities,
+        remove: vec![],
+    })
+}
+
+fn power_fits_at(layout: &Layout, at: Tile, grid: &Grid, banned: &[Box4], allow_meltable: bool) -> bool {
+    let on_site = |(x, y): Tile| (x + at.0, y + at.1);
+    let allowed = |tile| !crate::logistics::base::is_tile_in_boxes(tile, banned);
+    let tile_ok = |tile| {
+        let cell = grid.at(tile);
+        allowed(tile) && (is_free_ch(cell) || (allow_meltable && cell == b'M'))
+    };
+    let entities_fit = layout.entities.iter().all(|entity| {
+        if entity.name == "offshore-pump" {
+            let tile = on_site(entity.tile());
+            return allowed(tile) && crate::logistics::base::pump_tile_ok(grid, tile, entity.d);
+        }
+        entity.tiles().map(on_site).all(tile_ok)
+    });
+    entities_fit && layout.ports.iter().filter(|p| p.external).all(|p| tile_ok(on_site(p.outside())))
+}
+
+fn place_gleba_farm(
+    ctx: &LogisticsContext,
+    step: &PlanStep,
+    next: &mut PlanStep,
+    label: &str,
+    mode: &str,
+) -> Result<Diff> {
+    let data = ctx.data();
+    let surface = ctx.surface();
+    let crop = step.params.get("crop").and_then(Json::as_str).unwrap_or("yumako");
+    let plant = match crop {
+        "yumako" => "yumako-tree",
+        "jellynut" => "jellystem",
+        _ => "yumako-tree",
+    };
+    let layout = production::layout(&step.kind, &json!(step.params), &data)?;
+    let (w, h) = layout.size();
+    let (bx, by) = ctx.bus_state(None).map(|bus| (bus.x0, bus.b)).unwrap_or_else(|| {
+        let (x, y) = ctx.perception.agent_center(Some(&surface), (0.0, 0.0));
+        (x.floor() as i64, y.floor() as i64)
+    });
+    ctx.ensure_chunks(bx - 448, by - 448, bx + 448, by + 448);
+    let scan = ctx.bridge().call("scan_resources", json!({
+        "center": {"x": bx, "y": by},
+        "radius": 512,
+        "names": [plant],
+        "include_plants": true,
+        "limit": 16,
+        "surface": surface,
+    }))?;
+    let mut clusters: Vec<Json> = scan.list_of("clusters").to_vec();
+    clusters.sort_by(|a, b| {
+        a["dist"].as_f64().unwrap_or(1e9).total_cmp(&b["dist"].as_f64().unwrap_or(1e9))
+    });
+    if clusters.is_empty() {
+        return Err(Error::Named("PlacementError".into(), format!("512 格内未找到 {plant} 植物群落")));
+    }
+    let (_, banned) = ctx.zones()?;
+    let tower_offsets: Vec<Tile> = layout.entities.iter()
+        .filter(|e| e.name == "agricultural-tower")
+        .map(|e| (e.x + 1, e.y + 1))
+        .collect();
+    let mut last_error: Option<String> = None;
+
+    for cluster in clusters.iter().take(6) {
+        let Some(cx) = cluster["center"]["x"].as_f64().map(|v| v.floor() as i64) else { continue };
+        let Some(cy) = cluster["center"]["y"].as_f64().map(|v| v.floor() as i64) else { continue };
+        let (x0, y0, x1, y1) = (cx - 48, cy - 48, cx + 48, cy + 48);
+        let grid = ctx.scan_grid(x0, y0, x1, y1)?;
+        let rgrid = ctx.bridge().call("resource_grid", json!({
+            "area": [[x0, y0], [x1, y1]],
+            "ore": plant,
+            "include_plants": true,
+            "surface": surface,
+        }))?;
+        let mut plant_tiles: Vec<Tile> = Vec::new();
+        for (ry, row) in rgrid.list_of("rows").iter().enumerate() {
+            let Some(s) = row.as_str() else { continue };
+            for (rx, b) in s.bytes().enumerate() {
+                if b == b'O' {
+                    plant_tiles.push((x0 + rx as i64, y0 + ry as i64));
+                }
+            }
+        }
+        if plant_tiles.is_empty() {
+            continue;
+        }
+        let mut candidates: Vec<((bool, i64, i64), Tile, i64)> = Vec::new();
+        for ax in (x0 + 4)..=(x1 - 4 - w) {
+            for ay in (y0 + 4)..=(y1 - 4 - h) {
+                let fits = layout.entities.iter().all(|e| {
+                    e.tiles().all(|(ex, ey)| {
+                        let t = (ax + ex, ay + ey);
+                        crate::perception::scanner::is_site_free_ch(grid.at(t))
+                            && !crate::logistics::base::is_tile_in_boxes(t, &banned)
+                    })
+                }) && layout.ports.iter().filter(|p| p.external).all(|p| {
+                    let (ox, oy) = p.outside();
+                    let t = (ax + ox, ay + oy);
+                    crate::perception::scanner::is_site_free_ch(grid.at(t))
+                        && !crate::logistics::base::is_tile_in_boxes(t, &banned)
+                });
+                if !fits {
+                    continue;
+                }
+                let harvestable = plant_tiles.iter().filter(|&&(px, py)| {
+                    let inside_fp = px >= ax && px < ax + w && py >= ay && py < ay + h;
+                    !inside_fp && tower_offsets.iter().any(|&(tx, ty)| {
+                        (px - (ax + tx)).abs() <= 10 && (py - (ay + ty)).abs() <= 10
+                    })
+                }).count() as i64;
+                if harvestable < 2 {
+                    continue;
+                }
+                let dist2 = (ax - bx).pow(2) + (ay - by).pow(2);
+                // Prefer sites with >= 4 mature plants first, then closest to bus, then more plants.
+                candidates.push(((harvestable < 4, dist2, -harvestable), (ax, ay), harvestable));
+            }
+        }
+        candidates.sort_by_key(|c| c.0);
+        for (_, at, harvestable) in candidates.into_iter().take(24) {
+            crate::core::taskctl::checkpoint()?;
+            let moved = layout.moved(at.0, at.1);
+            let mut diff = Diff { add: moved.entities.clone(), remove: vec![] };
+            match preflight(ctx, &mut diff, &surface, label, mode)? {
+                None => {
+                    collect_ports(next, &moved.ports, &diff.add, ctx);
+                    next.params.insert("_at".into(), json!(at));
+                    next.params.insert("_harvestable_plants".into(), json!(harvestable));
+                    return Ok(diff);
+                }
+                Some(conflict) => last_error = Some(conflict.to_string()),
+            }
+        }
+    }
+    Err(Error::Named(
+        "PlacementError".into(),
+        format!(
+            "{plant} 群落附近找不到可施工的农业塔空位：{}",
+            last_error.unwrap_or_else(|| "湿地或障碍物阻挡".into())
+        ),
+    ))
+}
+
+fn bridge_gleba_wetland_causeway(
+    ctx: &LogisticsContext,
+    label: &str,
+    from: Tile,
+    to: Tile,
+    avoid: &crate::geometry::routers::belt_router::FxSet<Tile>,
+    access: Option<&crate::geometry::routers::belt_router::FxSet<Tile>>,
+) -> Result<bool> {
+    use crate::geometry::terrain_math::{planet_terrain_plan, CONCRETE_ITEM};
+    use std::cmp::Reverse;
+    use std::collections::{BTreeMap, HashMap};
+
+    let surface = ctx.surface();
+    if crate::rules::surface_ctx::canonical_planet(&surface) != "gleba"
+        || !ctx.tech().recipe_enabled("landfill")
+    {
+        return Ok(false);
+    }
+    let pad = 64;
+    let x0 = from.0.min(to.0) - pad;
+    let y0 = from.1.min(to.1) - pad;
+    let x1 = from.0.max(to.0) + pad + 1;
+    let y1 = from.1.max(to.1) + pad + 1;
+    let grid = ctx.scan_grid(x0, y0, x1, y1)?;
+    let (_, banned) = ctx.zones()?;
+    let districts: Vec<BoxI> = ctx.with_snap(|snap| {
+        snap.spatial.districts.values().map(|d| d.bounds).collect()
+    }).unwrap_or_default();
+
+    let in_bounds = |t: Tile| t.0 >= x0 && t.0 < x1 && t.1 >= y0 && t.1 < y1;
+    let tile_cost = |t: Tile| -> Option<u32> {
+        if t == from || t == to {
+            return Some(1);
+        }
+        if !in_bounds(t) || avoid.contains(&t) || crate::logistics::base::is_tile_in_boxes(t, &banned) {
+            return None;
+        }
+        let in_access = access.is_some_and(|a| a.contains(&t));
+        if !in_access && districts.iter().any(|b| b.contains_tile(t)) {
+            return None;
+        }
+        let ch = grid.at_char(t);
+        if crate::perception::scanner::is_site_free_ch(ch as u8) {
+            Some(1)
+        } else if ch == 'W' {
+            Some(45)
+        } else {
+            None
+        }
+    };
+
+    let mut dist: HashMap<Tile, u32> = HashMap::new();
+    let mut prev: HashMap<Tile, Tile> = HashMap::new();
+    let mut heap: BinaryHeap<Reverse<(u32, Tile)>> = BinaryHeap::new();
+    dist.insert(from, 0);
+    heap.push(Reverse((0, from)));
+    let mut found = false;
+    let mut pops = 0usize;
+    while let Some(Reverse((d, u))) = heap.pop() {
+        if u == to {
+            found = true;
+            break;
+        }
+        if d > *dist.get(&u).unwrap_or(&u32::MAX) {
+            continue;
+        }
+        pops += 1;
+        if pops > 450_000 {
+            break;
+        }
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let v = (u.0 + dx, u.1 + dy);
+            let Some(step_c) = tile_cost(v) else { continue };
+            let nd = d.saturating_add(step_c);
+            if nd < *dist.get(&v).unwrap_or(&u32::MAX) {
+                dist.insert(v, nd);
+                prev.insert(v, u);
+                heap.push(Reverse((nd, v)));
+            }
+        }
+    }
+    if !found {
+        return Ok(false);
+    }
+
+    let mut water: BTreeMap<Tile, char> = BTreeMap::new();
+    let mut cur = to;
+    while cur != from {
+        if grid.at_char(cur) == 'W' {
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1)] {
+                let nb = (cur.0 + dx, cur.1 + dy);
+                if in_bounds(nb)
+                    && grid.at_char(nb) == 'W'
+                    && !crate::logistics::base::is_tile_in_boxes(nb, &banned)
+                    && (access.is_some_and(|a| a.contains(&nb))
+                        || !districts.iter().any(|b| b.contains_tile(nb)))
+                {
+                    water.insert(nb, 'W');
+                }
+            }
+        }
+        let Some(&p) = prev.get(&cur) else { break };
+        cur = p;
+    }
+    if water.is_empty() || water.len() > 400 {
+        return Ok(false);
+    }
+    let plan = planet_terrain_plan(&surface, &water, &[], CONCRETE_ITEM, false)?;
+    let results = super::terrain::submit(ctx, "instant", &format!("{label}:wetland-causeway"), plan.list_of("stages"))?;
+    Ok(results.iter().any(|row| row["tiles"].as_u64().is_some_and(|n| n > 0)))
+}
+
+fn place_pad_unloader(
+    ctx: &LogisticsContext,
+    step: &PlanStep,
+    next: &mut PlanStep,
+    label: &str,
+    mode: &str,
+) -> Result<Diff> {
+    let surface = ctx.surface();
+    let data = ctx.data();
+    let item = step
+        .params
+        .get("item")
+        .and_then(Json::as_str)
+        .ok_or_else(|| Error::Value("着陆台卸货口步骤缺少 item".into()))?;
+    let belt = step
+        .params
+        .get("belt")
+        .and_then(Json::as_str)
+        .unwrap_or("transport-belt");
+    let inserter = step
+        .params
+        .get("inserter")
+        .and_then(Json::as_str)
+        .unwrap_or("fast-inserter");
+    let pole = step
+        .params
+        .get("pole")
+        .and_then(Json::as_str)
+        .unwrap_or("medium-electric-pole");
+
+    let store = district::store(ctx)?;
+    let (pad_rect, ai_occupied, ai_poles) = store.with_snapshot(Some(&surface), |snap| {
+        let mut pad: Option<(i64, i64, i64, i64)> = None;
+        let mut occ: HashSet<Tile> = HashSet::new();
+        let mut poles: Vec<(f64, f64, f64)> = Vec::new();
+        for a in snap.assets.assets.values() {
+            if a.owner != "ai" {
+                continue;
+            }
+            for dx in 0..a.w.max(1) {
+                for dy in 0..a.h.max(1) {
+                    occ.insert((a.x + dx, a.y + dy));
+                }
+            }
+            if a.name == "cargo-landing-pad" && pad.is_none() {
+                pad = Some((a.x, a.y, a.w.max(8), a.h.max(8)));
+            }
+            if let Some(ps) = data.poles.get(&a.name) {
+                poles.push((
+                    a.x as f64 + a.w.max(1) as f64 / 2.0,
+                    a.y as f64 + a.h.max(1) as f64 / 2.0,
+                    ps.supply_distance,
+                ));
+            }
+        }
+        (pad, occ, poles)
+    })?;
+    let (px, py, pw, ph) = match pad_rect {
+        Some(rect) => rect,
+        None => {
+            let report = ctx.bridge().call("landing_pads", json!({"surface": surface}))?;
+            let first = report
+                .list_of("pads")
+                .first()
+                .ok_or_else(|| Error::Command(format!("{surface} 上找不到货运着陆台，无法安装 {item} 卸货口")))?;
+            let cx = first["position"]["x"]
+                .as_f64()
+                .or_else(|| first["x"].as_f64())
+                .ok_or_else(|| Error::Command("货运着陆台坐标无效".into()))?;
+            let cy = first["position"]["y"]
+                .as_f64()
+                .or_else(|| first["y"].as_f64())
+                .ok_or_else(|| Error::Command("货运着陆台坐标无效".into()))?;
+            ((cx - 4.0).round() as i64, (cy - 4.0).round() as i64, 8, 8)
+        }
+    };
+
+    let bus_anchor = ctx
+        .bus_state(None)
+        .map(|b| (b.x0 as f64, b.b as f64))
+        .unwrap_or((px as f64, py as f64));
+    let banned = ctx.zones()?.1;
+
+    // Enumerate all perimeter tiles around the 8x8 cargo-landing-pad.
+    // Factorio inserter direction = pickup direction (pointing toward the pad).
+    let mut cands: Vec<(i64, i64, i64)> = Vec::new();
+    for k in 0..pw {
+        cands.push((px + k, py - 1, N)); // North side: pick S, drop N
+        cands.push((px + k, py + ph, S)); // South side: pick N, drop S
+    }
+    for k in 0..ph {
+        cands.push((px + pw, py + k, E)); // East side: pick W, drop E
+        cands.push((px - 1, py + k, W)); // West side: pick E, drop W
+    }
+    cands.sort_by(|&(ax, ay, ad), &(bx, by, bd)| {
+        let spaced = |ix: i64, iy: i64, dir: i64| {
+            let perp = if matches!(dir, N | S) {
+                [(ix - 1, iy), (ix + 1, iy)]
+            } else {
+                [(ix, iy - 1), (ix, iy + 1)]
+            };
+            i64::from(perp.iter().any(|t| ai_occupied.contains(t)))
+        };
+        let dist2 = |ix: i64, iy: i64| {
+            let dx = ix as f64 - bus_anchor.0;
+            let dy = iy as f64 - bus_anchor.1;
+            dx * dx + dy * dy
+        };
+        spaced(ax, ay, ad)
+            .cmp(&spaced(bx, by, bd))
+            .then_with(|| dist2(ax, ay).total_cmp(&dist2(bx, by)))
+            .then_with(|| (ay, ax).cmp(&(by, bx)))
+    });
+
+    let mut last_err = String::new();
+    for (ix, iy, out_dir) in cands {
+        let out_tile = add1((ix, iy), out_dir);
+        let approach = add1(out_tile, out_dir);
+        if ai_occupied.contains(&(ix, iy))
+            || ai_occupied.contains(&out_tile)
+            || ai_occupied.contains(&approach)
+            || crate::logistics::base::is_tile_in_boxes((ix, iy), &banned)
+            || crate::logistics::base::is_tile_in_boxes(out_tile, &banned)
+            || crate::logistics::base::is_tile_in_boxes(approach, &banned)
+        {
+            continue;
+        }
+        let ins_dir = (out_dir + 8) % 16;
+        let mut arm = make(&data, inserter, ix, iy, ins_dir)?;
+        arm.filter = Some(item.into());
+        arm.role = "pad-unloader".into();
+        let mut stub = make(&data, belt, out_tile.0, out_tile.1, out_dir)?;
+        stub.role = "pad-unloader".into();
+        let mut add = vec![arm, stub];
+
+        let covered = ai_poles.iter().any(|&(cx, cy, sd)| {
+            (ix as f64 + 0.5 - cx).abs() <= sd && (iy as f64 + 0.5 - cy).abs() <= sd
+        });
+        if !covered {
+            let perp = if matches!(out_dir, N | S) {
+                [(ix + 1, iy), (ix - 1, iy), (ix + 1, out_tile.1), (ix - 1, out_tile.1)]
+            } else {
+                [(ix, iy + 1), (ix, iy - 1), (out_tile.0, iy + 1), (out_tile.0, iy - 1)]
+            };
+            if let Some(&(qx, qy)) = perp.iter().find(|&&(qx, qy)| {
+                !ai_occupied.contains(&(qx, qy))
+                    && (qx, qy) != out_tile
+                    && (qx, qy) != approach
+                    && !crate::logistics::base::is_tile_in_boxes((qx, qy), &banned)
+            }) {
+                if let Ok(mut p) = make(&data, pole, qx, qy, N) {
+                    p.role = "power".into();
+                    add.push(p);
+                }
+            }
+        }
+
+        let mut diff = Diff { add, remove: vec![] };
+        let mut checked = preflight(ctx, &mut diff, &surface, label, mode)?;
+        if mode == "instant" {
+            if let Some(conflicts) = &mut checked {
+                if conflicts
+                    .list_of("conflicts")
+                    .iter()
+                    .any(|r| matches!(r["reason"].as_str(), Some("water" | "meltable")))
+                    && super::terrain::fill_blocking_water(ctx, label, conflicts, &mut diff, false)?
+                {
+                    checked = preflight(ctx, &mut diff, &surface, label, mode)?;
+                }
+            }
+        }
+        if let Some(conflict) = checked {
+            last_err = conflict.to_string();
+            continue;
+        }
+        let mut anchors: Vec<Tile> = diff
+            .add
+            .iter()
+            .filter(|e| data.poles.contains_key(&e.name))
+            .map(Entity::tile)
+            .collect();
+        if anchors.is_empty() {
+            if let Some(&(cx, cy, _)) = ai_poles.iter().find(|&&(cx, cy, sd)| {
+                (ix as f64 + 0.5 - cx).abs() <= sd && (iy as f64 + 0.5 - cy).abs() <= sd
+            }) {
+                anchors.push((cx.floor() as i64, cy.floor() as i64));
+            }
+        }
+        if !anchors.is_empty() {
+            next.params.insert("_anchors".into(), json!(anchors));
+            next.params.insert("_field_outpost".into(), json!(true));
+        }
+        next.params.insert(
+            "_ports".into(),
+            json!([{
+                "port": "out",
+                "kind": "out",
+                "at": [out_tile.0, out_tile.1],
+                "d": out_dir,
+                "items": [item],
+            }]),
+        );
+        return Ok(diff);
+    }
+    Err(Error::Command(format!(
+        "{surface} 货运着陆台周围找不到 {item} 卸货口空位：{last_err}"
+    )))
+}
+
+fn route_belt_link(ctx: &LogisticsContext, plan: &Plan, step: &PlanStep, label: &str, mode: &str) -> Result<Diff> {
+    let params = json!(step.params);
+    let port = |end: &str, key: &str, plan_key: &str, at_key: &str, dir_key: &str| -> Result<(Tile, i64)> {
+        if let (Some(at_val), Some(d)) = (
+            params.get(at_key),
+            params.get(dir_key).and_then(Json::as_i64),
+        ) {
+            if let Ok(at) = serde_json::from_value::<Tile>(at_val.clone()) {
+                return Ok((at, d));
+            }
+        }
+        let id = params[end].as_str().ok_or_else(|| Error::Command(format!("传送带连接缺少 {end}")))?;
+        let name = params[key].as_str().ok_or_else(|| Error::Command(format!("传送带连接缺少 {key}")))?;
+        let parent = if let Some(pid) = params.get(plan_key).and_then(Json::as_str) {
+            let surface = ctx.surface();
+            let store = district::store(ctx)?;
+            store
+                .plans(Some(&surface))?
+                .get(pid)
+                .and_then(|rec| rec.plan.step(id).cloned())
+                .ok_or_else(|| Error::Command(format!("计划 {pid} 中没有步骤 {id}")))?
+        } else {
+            plan.step(id)
+                .cloned()
+                .ok_or_else(|| Error::Command(format!("没有步骤 {id}")))?
+        };
+        let ports = parent.params.get("_ports").and_then(Json::as_array);
+        let outlet = ports.into_iter().flatten().find(|port| port["port"] == name)
+            .ok_or_else(|| Error::Command(format!("{id} 的 {name} 口还未定位")))?;
+        let at = serde_json::from_value(outlet["at"].clone())?;
+        let d = outlet["d"].as_i64().ok_or_else(|| Error::Command(format!("{id} 的端口方向无效")))?;
+        Ok((at, d))
+    };
+    let (from, in_dir) = port("from", "from_port", "_from_plan", "_from_at", "_from_dir")?;
+    let (to, out_dir) = port("to", "to_port", "_to_plan", "_to_at", "_to_dir")?;
+    let belt = params["belt"].as_str().ok_or_else(|| Error::Command("缺少连接传送带档位".into()))?;
+    let mut avoid: crate::geometry::routers::belt_router::FxSet<Tile> = Default::default();
+    for s in &plan.steps {
+        if let Some(ports) = s.params.get("_ports").and_then(Json::as_array) {
+            for p in ports {
+                if let Ok(at) = serde_json::from_value::<Tile>(p["at"].clone()) {
+                    if at != from && at != to {
+                        avoid.insert(at);
+                        if let Some(d) = p["d"].as_i64() {
+                            let step_dir = if p["kind"] == "in" { (d + 8) % 16 } else { d };
+                            let adj = add1(at, step_dir);
+                            if adj != from && adj != to {
+                                avoid.insert(adj);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut access = ctx.district_port_access(from, Some(in_dir));
+    if let Some(approach) = ctx.district_port_access(to, Some((out_dir + 8) % 16)) {
+        access.get_or_insert_with(Default::default).extend(approach);
+    }
+    let surface = ctx.surface();
+    let mut bridged = false;
+    let mut last_diff: Option<Diff> = None;
+    for _attempt in 0..8 {
+        crate::core::taskctl::checkpoint()?;
+        let supplier = Supplier::new(ctx.clone())?;
+        let mut add = match supplier.route_smart_with_access(belt, from, in_dir, to, out_dir, &[], &avoid, None, false, access.as_ref()) {
+            Ok(ents) => ents,
+            Err(err) if !bridged && mode == "instant" && crate::logistics::mining::is_supply_err(&err) => {
+                bridged = true;
+                if bridge_gleba_wetland_causeway(ctx, label, from, to, &avoid, access.as_ref())? {
+                    Supplier::new(ctx.clone())?.route_smart_with_access(belt, from, in_dir, to, out_dir, &[], &avoid, None, false, access.as_ref())?
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        if crate::rules::surface_ctx::canonical_planet(&surface) == "aquilo" {
+            add = insert_aquilo_belt_thermal_gates(&ctx.data(), belt, add)?;
+        }
+        let mut diff = Diff { add, remove: vec![] };
+        let Some(conflicts) = preflight(ctx, &mut diff, &surface, label, mode)? else {
+            return Ok(diff);
+        };
+        if mode == "instant"
+            && conflicts.list_of("conflicts").iter().any(|r| matches!(r["reason"].as_str(), Some("water" | "meltable")))
+            && super::terrain::fill_blocking_water(ctx, label, &mut conflicts.clone(), &mut diff, false)?
+        {
+            if preflight(ctx, &mut diff, &surface, label, mode)?.is_none() {
+                return Ok(diff);
+            }
+        }
+        let before = avoid.len();
+        for row in conflicts.list_of("conflicts") {
+            let is_cliff = row["reason"] == "cliff";
+            let mut mark = |x: f64, y: f64| {
+                let t = (x.floor() as i64, y.floor() as i64);
+                if t != from && t != to {
+                    avoid.insert(t);
+                }
+                if is_cliff {
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            let nb = (t.0 + dx, t.1 + dy);
+                            if nb != from && nb != to {
+                                avoid.insert(nb);
+                            }
+                        }
+                    }
+                }
+            };
+            if let (Some(x), Some(y)) = (row["x"].as_f64(), row["y"].as_f64()) {
+                mark(x, y);
+            }
+            if let (Some(x), Some(y)) = (row["at"]["x"].as_f64(), row["at"]["y"].as_f64()) {
+                mark(x, y);
+            }
+        }
+        last_diff = Some(diff);
+        if avoid.len() == before {
+            break;
+        }
+    }
+    Ok(last_diff.unwrap_or_default())
+}
+
+/// On Aquilo, insert aligned 1-tile underground pass-through gates at `x % 16 == 0`
+/// (horizontal runs) and `y % 16 == 0` (vertical runs) along `belt_link` runs so long
+/// solid-fuel belts never seal off south-side booster heating-towers from the modules north
+/// of the belt (aligned with `PipeRouter::insert_thermal_gates`).
+fn insert_aquilo_belt_thermal_gates(data: &GameData, belt: &str, path: Vec<Entity>) -> Result<Vec<Entity>> {
+    if path.len() < 5 {
+        return Ok(path);
+    }
+    let ug = data.underground_for(belt)?;
+    let tile_to_idx: HashMap<Tile, usize> = path
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.tile(), i))
+        .collect();
+    let mut out = path;
+    let mut removed = vec![false; out.len()];
+    let mut i = 2usize;
+    while i + 2 < out.len() {
+        if removed[i - 1]
+            || removed[i]
+            || removed[i + 1]
+            || out[i - 2].name != belt
+            || out[i - 1].name != belt
+            || out[i].name != belt
+            || out[i + 1].name != belt
+            || out[i + 2].name != belt
+        {
+            i += 1;
+            continue;
+        }
+        let d = out[i].d;
+        if out[i - 1].d != d || out[i + 1].d != d {
+            i += 1;
+            continue;
+        }
+        let (t_m2, t_m1, t0, t_p1, t_p2) = (
+            out[i - 2].tile(),
+            out[i - 1].tile(),
+            out[i].tile(),
+            out[i + 1].tile(),
+            out[i + 2].tile(),
+        );
+        if add(t_m2, d, 1) != t_m1
+            || add(t_m1, d, 1) != t0
+            || add(t0, d, 1) != t_p1
+            || add(t_p1, d, 1) != t_p2
+        {
+            i += 1;
+            continue;
+        }
+        let aligned = if d == E || d == W {
+            t0.0.rem_euclid(16) == 0
+        } else {
+            t0.1.rem_euclid(16) == 0
+        };
+        if !aligned {
+            i += 1;
+            continue;
+        }
+        let touches_extra = [t_m1, t0, t_p1].iter().any(|&t| {
+            [N, E, S, W].iter().any(|&nd| {
+                let nb = add(t, nd, 1);
+                tile_to_idx
+                    .get(&nb)
+                    .is_some_and(|&j| j < i - 2 || j > i + 2)
+            })
+        });
+        if touches_extra {
+            i += 1;
+            continue;
+        }
+        let role = out[i].role.clone();
+        let mut inp = make(data, &ug, t_m1.0, t_m1.1, d)?.role(&role);
+        inp.ug = Some("input".into());
+        let mut outp = make(data, &ug, t_p1.0, t_p1.1, d)?.role(&role);
+        outp.ug = Some("output".into());
+        out[i - 1] = inp;
+        removed[i] = true;
+        out[i + 1] = outp;
+        i += 3;
+    }
+    Ok(out
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, e)| (!removed[idx]).then_some(e))
+        .collect())
+}
+
+#[cfg(test)]
+mod wall_tests {
+    use super::{open_blocking_walls, Diff, MAX_OPENED_WALL_TILES};
+    use serde_json::json;
+
+    fn wall(x: f64, y: f64) -> serde_json::Value {
+        json!({"name":"transport-belt","x":x,"y":y,"reason":"ai_entity","what":"stone-wall","at":{"x":x,"y":y}})
+    }
+
+    #[test]
+    fn opens_only_the_ai_walls_a_crossing_belt_hits() {
+        let mut diff = Diff::default();
+        let conflicts = vec![
+            wall(133.5, 82.5),
+            wall(133.5, 82.5),
+            json!({"reason":"ai_entity","what":"small-electric-pole","at":{"x":10.5,"y":4.5}}),
+            json!({"reason":"human_entity","what":"stone-wall","at":{"x":20.5,"y":4.5}}),
+            json!({"reason":"water","at":{"x":1.5,"y":1.5}}),
+        ];
+        assert!(open_blocking_walls(&mut diff, &conflicts));
+        assert_eq!(diff.remove.len(), 1);
+        assert_eq!((diff.remove[0].name.as_str(), diff.remove[0].x, diff.remove[0].y), ("stone-wall", 133, 82));
+        // A second pass over the same conflicts queues nothing new.
+        assert!(!open_blocking_walls(&mut diff, &conflicts));
+    }
+
+    #[test]
+    fn leaves_a_perimeter_alone_when_the_module_would_sit_on_it() {
+        let mut diff = Diff::default();
+        let conflicts: Vec<_> = (0..=MAX_OPENED_WALL_TILES).map(|i| wall(100.5 + i as f64, 50.5)).collect();
+        assert!(!open_blocking_walls(&mut diff, &conflicts));
+        assert!(diff.remove.is_empty());
+    }
+
+    #[test]
+    fn power_fits_at_allows_meltable_tiles_only_when_ice_overlay_is_enabled() {
+        use super::{power_fits_at, Entity, Grid, Layout, Port};
+        let mut layout = Layout::with_entities(vec![Entity::new("heating-tower", 0, 0, 3, 3, 0)]);
+        layout.ports.push(Port {
+            kind: "in".into(), items: vec!["solid-fuel".into()], x: 0, y: 0, d: 12,
+            rate: 1.0, name: "fuel".into(), split: Default::default(), external: true,
+        });
+        let mut grid = Grid::new(-4, -4, 8, 8);
+        grid.cells.fill(b'M');
+        assert!(!power_fits_at(&layout, (0, 0), &grid, &[], false));
+        assert!(power_fits_at(&layout, (0, 0), &grid, &[], true));
+        // Water still blocks even when meltable ice overlay is enabled.
+        let idx = (4 * grid.w + 4) as usize;
+        grid.cells[idx] = b'~';
+        assert!(!power_fits_at(&layout, (0, 0), &grid, &[], true));
+    }
+    #[test]
+    fn shared_depot_robot_gate_adds_existing_non_mall_depot_robots() {
+        use super::{adjust_shared_depot_robot_gate, Entity, Layout};
+        use crate::geometry::bus_layout::BusState;
+        let mut inserter = Entity::new("inserter", 2, 2, 1, 1, 0);
+        inserter.filter = Some("logistic-robot".into());
+        inserter.gate = Some((3, 4, "signal-Y".into(), 10));
+        let mut chest_inserter = Entity::new("inserter", 0, 2, 1, 1, 0);
+        chest_inserter.filter = Some("solar-panel".into());
+        chest_inserter.gate = Some((0, 3, "solar-panel".into(), 16));
+        let mut layout = Layout::with_entities(vec![chest_inserter, inserter]);
+        let bus: BusState = serde_json::from_value(json!({
+            "x0": 0, "B": 0, "end_x": 100,
+            "lanes": [],
+            "modules": [
+                {"id": "p9:s37-depot", "name": "depot", "kind": "depot", "x": 10, "y": 0, "width": 6, "height": 7, "entities": [], "ports": [], "info": {"robots": 10}},
+                {"id": "mall:s1-depot", "name": "depot", "kind": "depot", "x": 30, "y": 0, "width": 6, "height": 7, "entities": [], "ports": [], "info": {"mall": true, "robots": 25}}
+            ],
+            "taps": []
+        })).unwrap();
+        adjust_shared_depot_robot_gate(&mut layout, &bus);
+        assert_eq!(layout.entities[0].gate.as_ref().map(|g| g.3), Some(16));
+        assert_eq!(layout.entities[1].gate.as_ref().map(|g| g.3), Some(20));
+    }
+
+    #[test]
+    fn aquilo_belt_thermal_gates_open_aligned_crossings() {
+        use super::{insert_aquilo_belt_thermal_gates, make, W};
+        let data = crate::rules::gamedata::bundled_space_age();
+        // Straight westbound fuel belt from x=40 down to x=10 at y=24 (crosses x=32 and x=16).
+        let belt: Vec<_> = (10..=40)
+            .rev()
+            .map(|x| make(&data, "transport-belt", x, 24, W).unwrap())
+            .collect();
+        let gated = insert_aquilo_belt_thermal_gates(&data, "transport-belt", belt).unwrap();
+        assert!(!gated.iter().any(|e| e.tile() == (32, 24)), "x=32 gate must be open for heat-pipes");
+        assert!(!gated.iter().any(|e| e.tile() == (16, 24)), "x=16 gate must be open for heat-pipes");
+        let in33 = gated.iter().find(|e| e.tile() == (33, 24)).unwrap();
+        let out31 = gated.iter().find(|e| e.tile() == (31, 24)).unwrap();
+        assert_eq!((in33.name.as_str(), in33.d, in33.ug.as_deref()), ("underground-belt", W, Some("input")));
+        assert_eq!((out31.name.as_str(), out31.d, out31.ug.as_deref()), ("underground-belt", W, Some("output")));
+    }
+
+    #[test]
+    fn blocked_trimmed_extension_lanes_reroutes_and_exits_boundedly() {
+        use super::{blocked_trimmed_extension_lanes, propose, BusManager, Diff, Entity};
+        use crate::core::{Bridge, Error, Json, JsonExt, Result, Settings};
+        use crate::geometry::bus_layout::BusState;
+        use crate::geometry::templates::{base::N, production};
+        use crate::logistics::LogisticsContext;
+        use crate::perception::scanner::PerceptionEngine;
+        use crate::rules::TechState;
+        use crate::world::{Plan, PlanStep, WorldStore, WorldTransaction};
+        use std::collections::{HashMap, HashSet};
+        use std::sync::{Arc, Mutex, RwLock};
+
+        let data = crate::rules::gamedata::bundled();
+        let items = ["iron-ore".to_string(), "copper-ore".to_string()];
+        let supply: indexmap::IndexMap<String, f64> =
+            items.iter().map(|i| (i.clone(), 15.0)).collect();
+        let mut bus = BusManager::create(
+            0,
+            0,
+            &items,
+            "transport-belt",
+            6,
+            4,
+            "small-electric-pole",
+            &supply,
+            data.clone(),
+            true,
+        )
+        .unwrap();
+        let smelter_spec = json!({
+            "product": "iron-plate", "furnaces": 4, "furnace": "electric-furnace", "fuel": "",
+            "modules": [], "beacons": false, "beacon_modules": [],
+            "belt": "transport-belt", "inserter": "inserter", "pole": "small-electric-pole",
+        });
+        let smelter = production::layout("smelting", &smelter_spec, &data).unwrap();
+        bus.add_module(&smelter, Some("m1"), "smelting", None).unwrap();
+        let l1_idx = bus.state.lane_of("iron-plate").unwrap();
+        let l1_num = bus.state.lanes[l1_idx].index;
+        let l1_end = bus.state.key_end(&bus.state.lanes[l1_idx]);
+        // Add a second iron-plate trimmed lane l2 farther east by marking l1 exhausted briefly.
+        bus.state.lanes[l1_idx].demand = bus.state.lanes[l1_idx].supply;
+        let m2_x = l1_end + 40;
+        let added2 = bus.add_module(&smelter, Some("m2"), "smelting", Some(m2_x)).unwrap();
+        assert_eq!(added2.new_lanes.len(), 1);
+        let l2_num = added2.new_lanes[0].index;
+        let l2_end = bus.state.key_end(bus.state.lanes.iter().find(|l| l.index == l2_num).unwrap());
+        // Give l1 HIGHER spare (10.0) than l2 (2.0) so connect_tap_any picks l1 first.
+        let l1_pos = bus.state.lane_idx(l1_num).unwrap();
+        let l2_pos = bus.state.lane_idx(l2_num).unwrap();
+        bus.state.lanes[l1_pos].supply = 12.0;
+        bus.state.lanes[l1_pos].demand = 2.0;
+        bus.state.lanes[l2_pos].supply = 4.0;
+        bus.state.lanes[l2_pos].demand = 2.0;
+
+        let y1 = bus.state.geom().lane_row(l1_num);
+        let y2 = bus.state.geom().lane_row(l2_num);
+
+        // 1) Unit check on blocked_trimmed_extension_lanes filtering rules.
+        let pending = Diff {
+            add: vec![
+                Entity::new("transport-belt", l1_end + 5, y1, 1, 1, N).role("bus-lane"),
+                Entity::new("transport-belt", l1_end, y1, 1, 1, N).role("bus-lane"),
+                Entity::new("transport-belt", l2_end + 5, y2, 1, 1, N).role("route"),
+            ],
+            remove: vec![],
+        };
+        let conflicts = json!({
+            "conflicts": [
+                {"name": "transport-belt", "x": (l1_end + 5) as f64 + 0.5, "y": y1 as f64 + 0.5, "reason": "ai_entity", "what": "pipe-to-ground", "at": {"x": (l1_end + 5) as f64 + 0.5, "y": y1 as f64 + 0.5}},
+                // Inside key_end -> ignored.
+                {"name": "transport-belt", "x": l1_end as f64 + 0.5, "y": y1 as f64 + 0.5, "reason": "ai_entity", "what": "pipe-to-ground"},
+                // Not role=="bus-lane" -> ignored.
+                {"name": "transport-belt", "x": (l2_end + 5) as f64 + 0.5, "y": y2 as f64 + 0.5, "reason": "ai_entity", "what": "pipe-to-ground"},
+                // Non-ai_entity -> ignored.
+                {"name": "transport-belt", "x": (l1_end + 5) as f64 + 0.5, "y": y1 as f64 + 0.5, "reason": "human_entity", "what": "pipe"}
+            ]
+        });
+        assert_eq!(blocked_trimmed_extension_lanes(&bus.state, &pending, &conflicts), vec![l1_num]);
+
+        // 2) Full end-to-end propose(): mock check_placement blocks extensions on configured (row_y -> [min_x..=max_x]) pipe spans.
+        struct BlockedLaneBridge {
+            blocked_rows: Mutex<HashMap<i64, (i64, i64)>>,
+            checks: Mutex<usize>,
+        }
+        impl Bridge for BlockedLaneBridge {
+            fn call(&self, cmd: &str, args: Json) -> Result<Json> {
+                match cmd {
+                    "ping" => Ok(json!({"ok": true, "tick": 100})),
+                    "export_prototypes" => Ok(json!({})),
+                    "read_map_tags" => Ok(json!({"zones": [], "no_ai": []})),
+                    "enemy_bases" => Ok(json!({"bases": [], "demolishers": []})),
+                    "get_config" => Ok(json!({"human_margin": 2, "build_mode": "instant", "free_materials": false, "auto_craft": false})),
+                    "check_placement" => {
+                        *self.checks.lock().unwrap() += 1;
+                        let blocked_rows = self.blocked_rows.lock().unwrap();
+                        let mut hit = Vec::new();
+                        for (idx, ent) in args.list_of("entities").iter().enumerate() {
+                            let x = ent["x"].as_f64().unwrap_or(0.0);
+                            let y = ent["y"].as_f64().unwrap_or(0.0);
+                            let tx = x.floor() as i64;
+                            let ty = y.floor() as i64;
+                            if let Some(&(min_x, max_x)) = blocked_rows.get(&ty) {
+                                if (min_x..=max_x).contains(&tx) {
+                                    let name = ent.get("n").or_else(|| ent.get("name")).cloned().unwrap_or(Json::Null);
+                                    hit.push(json!({
+                                        "i": idx + 1,
+                                        "name": name,
+                                        "x": x,
+                                        "y": y,
+                                        "reason": "ai_entity",
+                                        "what": "pipe-to-ground",
+                                        "at": {"x": x, "y": y}
+                                    }));
+                                }
+                            }
+                        }
+                        Ok(json!({
+                            "preflight": {"conflict": hit.len(), "exists": 0, "ok": args.list_of("entities").len().saturating_sub(hit.len())},
+                            "conflicts": hit
+                        }))
+                    }
+                    other => Err(Error::Command(format!("unexpected mock call: {other}"))),
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "fai-place-trimmed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::new(&dir, "nauvis");
+        let district_id = "bus-test".to_string();
+        let mut seed = WorldTransaction::new("seed-bus");
+        seed.district_data_updates.insert(
+            district_id.clone(),
+            json!({"bus_state": serde_json::to_value(&bus.state).unwrap()}),
+        );
+        store.commit(&seed, Some("nauvis")).unwrap();
+
+        let bridge = Arc::new(BlockedLaneBridge {
+            blocked_rows: Mutex::new(HashMap::from([(y1, (l1_end + 1, l1_end + 15))])),
+            checks: Mutex::new(0),
+        });
+        let settings = Arc::new(RwLock::new(Settings {
+            surface: "nauvis".into(),
+            ..Settings::default()
+        }));
+        let bridge_dyn: Arc<dyn Bridge> = bridge.clone();
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge_dyn,
+            Some(data.clone()),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store.clone()),
+            Some(district_id.clone()),
+            None,
+        );
+
+        let plan = Plan::new("p12", "automation-science-pack", 1.0);
+        let mut step = PlanStep::new("s1-steel-plate", "smelting", "steel-plate");
+        step.params.insert("product".into(), json!("steel-plate"));
+        step.params.insert("furnaces".into(), json!(4));
+        step.params.insert("furnace".into(), json!("electric-furnace"));
+        step.params.insert("fuel".into(), json!(""));
+        step.params.insert("modules".into(), json!([]));
+        step.params.insert("beacons".into(), json!(false));
+        step.params.insert("beacon_modules".into(), json!([]));
+        step.params.insert("bus_inputs".into(), json!(true));
+        step.params.insert("belt".into(), json!("transport-belt"));
+        step.params.insert("inserter".into(), json!("inserter"));
+        step.params.insert("pole".into(), json!("small-electric-pole"));
+
+        // Case A: l1 blocked east of key_end -> reroutes on 2nd check to unobstructed l2!
+        let prop = propose(&ctx, &plan, &step, "p12:s1-steel-plate", "instant")
+            .expect("propose should avoid blocked trimmed lane l1 and succeed on l2");
+        let checks_a = *bridge.checks.lock().unwrap();
+        assert!(
+            (2..=3).contains(&checks_a),
+            "should fail on blocked l1 and succeed immediately on offset=0 retry via l2 (got {checks_a} checks)"
+        );
+        let next_bus: BusState = serde_json::from_value(
+            prop.delta.district_data_updates[&district_id]["bus_state"].clone(),
+        )
+        .unwrap();
+        let new_taps: HashSet<i64> = next_bus
+            .taps
+            .iter()
+            .filter(|t| t.module == "p12:s1-steel-plate")
+            .map(|t| t.lane)
+            .collect();
+        assert_eq!(new_taps, HashSet::from([l2_num]));
+        assert_eq!(
+            next_bus.key_end(next_bus.lanes.iter().find(|l| l.index == l1_num).unwrap()),
+            l1_end,
+            "persisted BusState must keep blocked trimmed lane l1 unextended and unpolluted"
+        );
+
+        // Case B: BOTH l1 and l2 blocked east of their key_ends -> retries boundedly and exits with Err.
+        *bridge.checks.lock().unwrap() = 0;
+        bridge
+            .blocked_rows
+            .lock()
+            .unwrap()
+            .insert(y2, (l2_end + 1, l2_end + 8));
+        let err = propose(&ctx, &plan, &step, "p12:s1-steel-plate", "instant")
+            .err()
+            .expect("all-blocked lanes must return PlacementError");
+        assert!(
+            err.to_string().contains("找不到"),
+            "all-blocked lanes must return PlacementError: {err}"
+        );
+        // Bounded check count: optional hole + at most 2 lane-avoid retries + (MAX_SLOT_OFFSET + 1) slots.
+        let total_checks = *bridge.checks.lock().unwrap();
+        assert!(
+            total_checks <= (super::MAX_SLOT_OFFSET as usize) + 6,
+            "all-blocked retry must terminate boundedly, got {total_checks} checks"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pad_unloader_places_distinct_filtered_arms_around_aquilo_landing_pad() {
+        use super::propose;
+        use crate::core::{Bridge, Json, Result, Settings};
+        use crate::geometry::templates::base::{Entity, N};
+        use crate::logistics::{base::entlikes, LogisticsContext};
+        use crate::perception::PerceptionEngine;
+        use crate::rules::{gamedata::bundled_space_age, TechState};
+        use crate::world::{ledgers::entities_to_asset_records, Plan, PlanStep, WorldStore, WorldTransaction};
+        use std::collections::HashSet;
+        use std::sync::{Arc, RwLock};
+
+        struct OpenBridge;
+        impl Bridge for OpenBridge {
+            fn call(&self, cmd: &str, _args: Json) -> Result<Json> {
+                match cmd {
+                    "check_placement" => Ok(json!({"preflight": {"conflict": 0, "exists": 0}, "conflicts": []})),
+                    _ => Ok(json!({})),
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("fai-pad-unloader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = WorldStore::new(&dir, "aquilo");
+        let pad = Entity::new("cargo-landing-pad", 0, 0, 8, 8, N);
+        let pole = Entity::new("medium-electric-pole", -2, -2, 1, 1, N);
+        let mut tx = WorldTransaction::new("seed-aquilo-pad");
+        tx.upsert_assets = entities_to_asset_records(
+            &entlikes(&[pad, pole]),
+            "ai",
+            "bus-aquilo-cryogenics",
+            "robonet-feeder",
+            "robonet",
+            false,
+        );
+        store.commit(&tx, Some("aquilo")).unwrap();
+
+        let data = bundled_space_age();
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        let bridge: Arc<dyn Bridge> = Arc::new(OpenBridge);
+        let perception = Arc::new(PerceptionEngine::new(
+            settings.clone(),
+            bridge,
+            Some(data),
+            Some(TechState::everything()),
+        ));
+        let ctx = LogisticsContext::new(
+            settings,
+            perception,
+            Some(store.clone()),
+            Some("bus-aquilo-cryogenics".into()),
+            None,
+        )
+        .with_surface_and_district("aquilo", "bus-aquilo-cryogenics");
+
+        let plan = Plan::new("p5", "rocket-part", 0.1);
+        let mut used_ports: HashSet<(i64, i64)> = HashSet::new();
+        for item in ["low-density-structure", "processing-unit", "rocket-fuel"] {
+            let mut step = PlanStep::new(&format!("u-{item}"), "pad_unloader", &format!("卸出 {item}"));
+            step.params.insert("item".into(), json!(item));
+            step.params.insert("belt".into(), json!("fast-transport-belt"));
+            step.params.insert("inserter".into(), json!("fast-inserter"));
+            step.params.insert("pole".into(), json!("medium-electric-pole"));
+            let prop = propose(&ctx, &plan, &step, &format!("p5:u-{item}"), "instant").unwrap();
+            let ports = prop.step.params["_ports"].as_array().unwrap();
+            assert_eq!(ports.len(), 1);
+            assert_eq!(ports[0]["port"], "out");
+            let at: (i64, i64) = serde_json::from_value(ports[0]["at"].clone()).unwrap();
+            assert!(used_ports.insert(at), "duplicate pad_unloader port at {at:?}");
+            assert!(prop.delta.upsert_assets.iter().any(|a| a.name == "fast-inserter"));
+            assert!(prop.delta.upsert_assets.iter().any(|a| a.name == "fast-transport-belt"));
+            store.commit(&prop.delta, Some("aquilo")).unwrap();
+        }
+        assert_eq!(used_ports.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
